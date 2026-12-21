@@ -140,7 +140,10 @@ const nodeServerConfig = {
   resolve: {
     mainFields: ["module", "main"],
     extensions: [".ts", ".js"],
-    alias: {},
+    alias: {
+      // Match the CommonJS entry used by @openfga/syntax-transformer so definition.ts shares a single ANTLR runtime.
+      antlr4$: path.join(__dirname, "server", "node_modules", "antlr4", "dist", "antlr4.node.cjs"),
+    },
     fallback: {},
   },
   module: {
@@ -183,7 +186,10 @@ const browserServerConfig = {
   resolve: {
     mainFields: ["module", "main"],
     extensions: [".ts", ".js"],
-    alias: {},
+    alias: {
+      // Match the CommonJS entry used by @openfga/syntax-transformer so definition.ts shares a single ANTLR runtime.
+      antlr4$: path.join(__dirname, "server", "node_modules", "antlr4", "dist", "antlr4.web.cjs"),
+    },
     fallback: {
       crypto: false,
     },

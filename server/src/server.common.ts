@@ -53,6 +53,7 @@ import {
   createEmptyModelIndex,
   mergeModelIndexes,
 } from "./model-index";
+import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -92,6 +93,10 @@ export function startServer(connection: _Connection) {
         textDocumentSync: TextDocumentSyncKind.Incremental,
         hoverProvider: true,
         documentSymbolProvider: true,
+        definitionProvider: true,
+        documentLinkProvider: {
+          resolveProvider: false,
+        },
         codeActionProvider: true,
         completionProvider: {
           triggerCharacters: [":", "#", "[", " ", ",", "<", "."],
@@ -137,8 +142,13 @@ export function startServer(connection: _Connection) {
     connection.languages.diagnostics.refresh();
   });
 
+  // Files read through the client for definitions and hovers, including misses, keyed by URI.
+  // Cleared whenever a watched model file changes on disk.
+  const externalFileCache = new Map<string, ReturnType<ReadExternalFile>>();
+
   connection.onDidChangeWatchedFiles(() => {
     clearCompletionCaches();
+    externalFileCache.clear();
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });
@@ -418,9 +428,39 @@ export function startServer(connection: _Connection) {
     return { items: [], kind: "full" };
   });
 
+  const readExternalFile: ReadExternalFile = async (baseUri, relativePath) => {
+    const uri = Utils.resolvePath(baseUri, "..", relativePath);
+    const openDoc = documents.get(uri.toString());
+    if (openDoc) {
+      return { uri, document: openDoc };
+    }
+    let file = externalFileCache.get(uri.toString());
+    if (!file) {
+      file = clientRequests.getFileContents(baseUri, relativePath).then(
+        (result) => ({
+          uri: result.uri,
+          document: TextDocument.create(result.uri.toString(), "openfga", 0, result.contents),
+        }),
+        () => undefined,
+      );
+      externalFileCache.set(uri.toString(), file);
+    }
+    return file;
+  };
+
   connection.onDocumentSymbol(({ textDocument }) => {
     const doc = documents.get(textDocument.uri);
     return doc?.languageId === "openfga" ? getDocumentSymbols(doc.getText()) : [];
+  });
+
+  connection.onDefinition(async ({ textDocument, position }) => {
+    const doc = documents.get(textDocument.uri);
+    return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
+  });
+
+  connection.onDocumentLinks(({ textDocument }) => {
+    const doc = documents.get(textDocument.uri);
+    return doc ? getDocumentLinks(doc) : [];
   });
 
   connection.onCodeAction((params: CodeActionParams) => {
@@ -468,11 +508,16 @@ export function startServer(connection: _Connection) {
     return documents.get(doc)?.getText().split("\n")[line];
   }
 
-  connection.onHover((params: HoverParams): Hover | undefined => {
+  connection.onHover(async (params: HoverParams): Promise<Hover | undefined> => {
     const doc = documents.get(params.textDocument.uri);
 
     if (doc === undefined) {
       return;
+    }
+
+    const symbolHover = await getSymbolHover(doc, params.position, readExternalFile);
+    if (symbolHover.handled) {
+      return symbolHover.hover;
     }
 
     const range = getRangeOfWord(doc, params.position);
