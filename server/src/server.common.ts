@@ -127,6 +127,9 @@ export function startServer(connection: _Connection) {
   // Caches for modular model completions to avoid repeated filesystem/RPC walks on every keystroke
   const fgaModDirCache = new Map<string, URI | null>();
   const fileContentsCache = new Map<string, string>();
+  // Files read through the client for definitions and hovers, including misses, keyed by URI.
+  // Evicted on document close and cleared whenever a watched model file changes on disk.
+  const externalFileCache = new Map<string, ReturnType<ReadExternalFile>>();
 
   function clearCompletionCaches() {
     fgaModDirCache.clear();
@@ -134,17 +137,15 @@ export function startServer(connection: _Connection) {
   }
 
   documents.onDidClose((event) => {
-    fileContentsCache.delete(URI.parse(event.document.uri).toString());
+    const uriKey = URI.parse(event.document.uri).toString();
+    fileContentsCache.delete(uriKey);
+    externalFileCache.delete(uriKey);
   });
 
   connection.onDidChangeConfiguration(() => {
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });
-
-  // Files read through the client for definitions and hovers, including misses, keyed by URI.
-  // Cleared whenever a watched model file changes on disk.
-  const externalFileCache = new Map<string, ReturnType<ReadExternalFile>>();
 
   connection.onDidChangeWatchedFiles(() => {
     clearCompletionCaches();
