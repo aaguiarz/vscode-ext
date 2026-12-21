@@ -300,7 +300,9 @@ function collectAssertionRelationRefs(
 
 function extractModelSlice(yamlDoc: Document, text: string): { start: number; end: number } | undefined {
   const modelNode = yamlDoc.get("model", true);
-  if (!isScalar(modelNode) || modelNode.type !== Scalar.BLOCK_LITERAL) return undefined;
+  if (!isScalar(modelNode) || (modelNode.type !== Scalar.BLOCK_LITERAL && modelNode.type !== Scalar.BLOCK_FOLDED)) {
+    return undefined;
+  }
 
   const srcToken = modelNode.srcToken;
   if (!srcToken || srcToken.type !== "block-scalar" || !modelNode.range) return undefined;

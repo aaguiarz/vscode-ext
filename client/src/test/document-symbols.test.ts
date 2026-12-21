@@ -406,8 +406,40 @@ suite("Document symbols", () => {
       await expectDefinition(yamlUri, 12, ": can.read", 8, "can.read", 5);
       await expectDefinition(yamlUri, 12, "from parent", 11, "parent", "from parent".length);
 
-      // External modular model via `model_file: ../modular-models/fga.mod`
+      // Folded block scalar (`model: >`) resolves in-model references, tuples, and assertions
       await vscode.window.activeTextEditor!.edit((edit) => edit.setEndOfLine(vscode.EndOfLine.LF));
+      await setTestContent(
+        [
+          "model: >",
+          "  model",
+          "",
+          "    schema 1.1",
+          "",
+          "  type user",
+          "",
+          "  type document",
+          "",
+          "    relations",
+          "",
+          "      define viewer: [user]",
+          "tuples:",
+          "  - user: user:anne",
+          "    relation: viewer",
+          "    object: document:1",
+          "tests:",
+          "  - name: folded",
+          "    check:",
+          "      - user: user:anne",
+          "        object: document:1",
+          "        assertions:",
+          "          viewer: true",
+        ].join("\n"),
+      );
+      await expectDefinition(yamlUri, 11, "[user]", 5, "user", 2);
+      await expectDefinition(yamlUri, 14, "viewer", 11, "viewer");
+      await expectDefinition(yamlUri, 22, "viewer", 11, "viewer");
+
+      // External modular model via `model_file: ../modular-models/fga.mod`
       await setTestContent(
         [
           "model_file: ../modular-models/fga.mod",
