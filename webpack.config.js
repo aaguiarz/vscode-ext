@@ -78,6 +78,7 @@ const nodeClientConfig = {
 
   entry: {
     "extension.node": "./src/extension.node.ts", // the entry point of this extension, 📖 -> https://webpack.js.org/configuration/entry-context/
+    "test/completion.test": "./src/test/completion.test.ts",
     "test/extension.test": "./src/test/extension.test.ts",
     "test/diagnostics.test": "./src/test/diagnostics.test.ts",
     "test/document-symbols.test": "./src/test/document-symbols.test.ts",

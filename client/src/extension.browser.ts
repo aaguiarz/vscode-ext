@@ -21,7 +21,7 @@ export function activate(context: ExtensionContext) {
     documentSelector,
     synchronize: {
       fileEvents: workspace.createFileSystemWatcher(
-        "**/?(fga.mod|*.{fga.yaml,fga,openfga,openfga.yaml,yaml,json,csv})",
+        "**/?(fga.mod|*.{fga.yaml,fga,openfga,openfga.yaml,yml,yaml,json,csv})",
       ),
     },
     initializationOptions: {},
