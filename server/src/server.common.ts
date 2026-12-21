@@ -11,6 +11,8 @@ import {
   MarkupKind,
   CodeActionParams,
   CodeAction,
+  CompletionItem,
+  CompletionParams,
   DocumentUri,
   DocumentDiagnosticReport,
   DocumentDiagnosticParams,
@@ -35,7 +37,23 @@ import {
 import { getRangeOfWord } from "./helpers";
 import { createDiagnostics } from "./dsl-utils";
 import { getDocumentSymbols } from "./document-symbols";
-import { URI } from "vscode-uri";
+import { getDslCompletions } from "./dsl-completion";
+import {
+  YamlTupleEntry,
+  extractModelFilePath,
+  extractVisibleTupleFilePaths,
+  findInlineModelBlock,
+  getYamlCompletions,
+  parseCsvTuples,
+} from "./yaml-completion";
+import {
+  ModelIndex,
+  buildModelIndexFromAuthorizationModel,
+  buildModelIndexFromDslTolerant,
+  createEmptyModelIndex,
+  mergeModelIndexes,
+} from "./model-index";
+import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
 import { AuthorizationModel } from "@openfga/sdk";
@@ -75,6 +93,9 @@ export function startServer(connection: _Connection) {
         hoverProvider: true,
         documentSymbolProvider: true,
         codeActionProvider: true,
+        completionProvider: {
+          triggerCharacters: [":", "#", "[", " ", ",", "<", "."],
+        },
         diagnosticProvider: {
           identifier: "openfga",
           documentSelector: null,
@@ -98,12 +119,26 @@ export function startServer(connection: _Connection) {
     return result;
   });
 
+  // Caches for modular model completions to avoid repeated filesystem/RPC walks on every keystroke
+  const fgaModDirCache = new Map<string, URI | null>();
+  const fileContentsCache = new Map<string, string>();
+
+  function clearCompletionCaches() {
+    fgaModDirCache.clear();
+    fileContentsCache.clear();
+  }
+
+  documents.onDidClose((event) => {
+    fileContentsCache.delete(URI.parse(event.document.uri).toString());
+  });
+
   connection.onDidChangeConfiguration(() => {
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });
 
   connection.onDidChangeWatchedFiles(() => {
+    clearCompletionCaches();
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });
@@ -458,6 +493,241 @@ export function startServer(connection: _Connection) {
       contents,
       range,
     };
+  });
+
+  async function getCachedFileContents(baseUri: URI, relativePath: string): Promise<{ contents: string; uri: URI }> {
+    const uri = Utils.resolvePath(baseUri, "..", relativePath);
+    const key = uri.toString();
+    const openDoc = documents.get(key);
+    if (openDoc) {
+      return { contents: openDoc.getText(), uri };
+    }
+    const cached = fileContentsCache.get(key);
+    if (cached !== undefined) {
+      return { contents: cached, uri };
+    }
+    const result = await clientRequests.getFileContents(baseUri, relativePath);
+    fileContentsCache.set(key, result.contents);
+    return result;
+  }
+
+  async function findFgaModCached(docUri: URI): Promise<{ contents: string; uri: URI } | undefined> {
+    const dirKey = Utils.dirname(docUri).toString();
+    if (fgaModDirCache.has(dirKey)) {
+      const cachedModUri = fgaModDirCache.get(dirKey);
+      if (!cachedModUri) {
+        return undefined;
+      }
+      try {
+        return await getCachedFileContents(cachedModUri, Utils.basename(cachedModUri));
+      } catch {
+        fgaModDirCache.delete(dirKey);
+      }
+    }
+
+    const found = await clientRequests.getFileUp(docUri, "fga.mod");
+    fgaModDirCache.set(dirKey, found?.uri ?? null);
+    if (found) {
+      fileContentsCache.set(found.uri.toString(), found.contents);
+    }
+    return found;
+  }
+
+  function parseDslToModelIndex(dsl: string): ModelIndex {
+    try {
+      const parsed = transformer.transformDSLToJSONObject(dsl);
+      if (parsed.schema_version) {
+        return buildModelIndexFromAuthorizationModel(parsed);
+      }
+    } catch {
+      // Mid-edit syntax error; fall back to tolerant indexing
+    }
+    return buildModelIndexFromDslTolerant(dsl);
+  }
+
+  async function resolveModFileToModelIndex(
+    fgaModUri: URI,
+    fgaModContents: string,
+    currentDoc?: { normalizedUri: string; text: string },
+  ): Promise<ModelIndex | undefined> {
+    let modFile: transformer.ModFile;
+    try {
+      modFile = transformer.transformModFileToJSON(fgaModContents);
+    } catch {
+      return undefined;
+    }
+
+    const files: transformer.ModuleFile[] = [];
+    let includedCurrentDoc = false;
+    for (const file of modFile.contents.value) {
+      try {
+        const res = await getCachedFileContents(fgaModUri, file.value);
+        if (currentDoc && res.uri.toString() === currentDoc.normalizedUri) {
+          includedCurrentDoc = true;
+        }
+        files.push({ name: file.value, contents: res.contents });
+      } catch {
+        // Ignore unreadable sibling files when building best-effort completions
+      }
+    }
+
+    if (files.length === 0) {
+      return undefined;
+    }
+
+    let index: ModelIndex;
+    try {
+      const model = transformer.transformModuleFilesToModel(files, modFile.schema.value);
+      index = buildModelIndexFromAuthorizationModel(model);
+    } catch {
+      index = createEmptyModelIndex();
+      for (const file of files) {
+        index = mergeModelIndexes(index, buildModelIndexFromDslTolerant(file.contents));
+      }
+    }
+
+    if (currentDoc && !includedCurrentDoc) {
+      return mergeModelIndexes(index, buildModelIndexFromDslTolerant(currentDoc.text));
+    }
+    return index;
+  }
+
+  async function resolveModularModelIndex(doc: TextDocument): Promise<ModelIndex | undefined> {
+    const docUri = URI.parse(doc.uri);
+    const fgaModFile = await findFgaModCached(docUri);
+    if (!fgaModFile?.contents || !fgaModFile.uri) {
+      return undefined;
+    }
+    return resolveModFileToModelIndex(fgaModFile.uri, fgaModFile.contents, {
+      normalizedUri: docUri.toString(),
+      text: doc.getText(),
+    });
+  }
+
+  async function resolveModelIndexForDsl(doc: TextDocument): Promise<ModelIndex> {
+    const text = doc.getText();
+    try {
+      const parsed = transformer.transformDSLToJSONObject(text);
+      if (parsed.schema_version) {
+        return buildModelIndexFromAuthorizationModel(parsed);
+      }
+    } catch {
+      // Mid-edit syntax error; fall through to modular or tolerant indexing
+    }
+
+    if (/^\s*module\b/m.test(text)) {
+      const modularIndex = await resolveModularModelIndex(doc);
+      if (modularIndex) {
+        return modularIndex;
+      }
+    }
+
+    return buildModelIndexFromDslTolerant(text);
+  }
+
+  async function resolveModelIndexForYaml(doc: TextDocument): Promise<ModelIndex> {
+    const text = doc.getText();
+    const inlineBlock = findInlineModelBlock(text);
+    if (inlineBlock && inlineBlock.text.trim().length > 0) {
+      return parseDslToModelIndex(inlineBlock.text);
+    }
+
+    const modelFile = extractModelFilePath(text);
+    if (!modelFile) {
+      return createEmptyModelIndex();
+    }
+
+    try {
+      const result = await getCachedFileContents(URI.parse(doc.uri), modelFile);
+      const path = result.uri.path;
+      if (path.endsWith(".json")) {
+        const parsed = JSON.parse(result.contents) as Omit<AuthorizationModel, "id">;
+        return buildModelIndexFromAuthorizationModel(parsed);
+      }
+      if (/(?:^|\/)fga\.mod$/.test(path)) {
+        return (await resolveModFileToModelIndex(result.uri, result.contents)) ?? createEmptyModelIndex();
+      }
+      return parseDslToModelIndex(result.contents);
+    } catch {
+      return createEmptyModelIndex();
+    }
+  }
+
+  async function resolveExternalTuplesForYaml(doc: TextDocument, positionLine: number): Promise<YamlTupleEntry[]> {
+    const tupleFiles = extractVisibleTupleFilePaths(doc.getText(), positionLine);
+    if (tupleFiles.length === 0) {
+      return [];
+    }
+
+    const tuples: YamlTupleEntry[] = [];
+    const docUri = URI.parse(doc.uri);
+
+    for (const tupleFile of tupleFiles) {
+      try {
+        const result = await getCachedFileContents(docUri, tupleFile);
+        const lowerPath = result.uri.path.toLowerCase();
+        if (lowerPath.endsWith(".csv")) {
+          const remaining = 1000 - tuples.length;
+          if (remaining <= 0) {
+            return tuples;
+          }
+          tuples.push(...parseCsvTuples(result.contents, remaining));
+          continue;
+        }
+        const parsed: unknown = lowerPath.endsWith(".json")
+          ? JSON.parse(result.contents)
+          : parseDocument(result.contents).toJSON();
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (tuples.length >= 1000) {
+              return tuples;
+            }
+            if (item && typeof item === "object") {
+              const rec = item as Record<string, unknown>;
+              tuples.push({
+                user: typeof rec.user === "string" ? rec.user : undefined,
+                relation: typeof rec.relation === "string" ? rec.relation : undefined,
+                object: typeof rec.object === "string" ? rec.object : undefined,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable or malformed tuple files
+      }
+    }
+
+    return tuples;
+  }
+
+  connection.onCompletion(async (params: CompletionParams): Promise<CompletionItem[]> => {
+    try {
+      const doc = documents.get(params.textDocument.uri);
+      if (!doc) {
+        return [];
+      }
+
+      if (doc.languageId === "openfga") {
+        const modelIndex = await resolveModelIndexForDsl(doc);
+        return getDslCompletions(doc.getText(), params.position, modelIndex);
+      }
+
+      if (doc.languageId === "yaml-store-openfga") {
+        const [modelIndex, externalTuples] = await Promise.all([
+          resolveModelIndexForYaml(doc),
+          resolveExternalTuplesForYaml(doc, params.position.line),
+        ]);
+        return getYamlCompletions(doc.getText(), params.position, modelIndex, externalTuples);
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error) {
+        console.error("Unhandled exception in onCompletion: " + err.message);
+        console.error(err.stack);
+      } else {
+        console.error("Unhandled exception in onCompletion: " + String(err));
+      }
+    }
+    return [];
   });
 
   // Make the text document manager listen on the connection

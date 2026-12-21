@@ -26,7 +26,7 @@ export function activate(context: ExtensionContext) {
     documentSelector: [{ language: "openfga" }, { language: "yaml-store-openfga" }, { language: "mod-openfga" }],
     synchronize: {
       fileEvents: workspace.createFileSystemWatcher(
-        "**/?(fga.mod|*.{fga.yaml,fga,openfga,openfga.yaml,yaml,json,csv})",
+        "**/?(fga.mod|*.{fga.yaml,fga,openfga,openfga.yaml,yml,yaml,json,csv})",
       ),
     },
   };

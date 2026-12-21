@@ -22,12 +22,12 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
       try {
         return await getFileContents(currentUri, fileName);
       } catch (err) {
-        if (currentUri.path === "/") {
+        const index = currentUri.path.lastIndexOf("/");
+        if (currentUri.path === "/" || index <= 0) {
           console.error(`Unable to find ${fileName}: ${err}`);
           return undefined;
         }
-        const index = currentUri.path.lastIndexOf("/");
-        currentUri = URI.parse(currentUri.path.substring(0, index));
+        currentUri = currentUri.with({ path: currentUri.path.substring(0, index) });
       }
     }
   };
