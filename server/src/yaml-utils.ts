@@ -256,15 +256,55 @@ function getScalarSpan(node: unknown, text: string): { value: string; start: num
   return { value: node.value, start, end };
 }
 
-// Replace aliases of scalars (`*name`) with the anchored scalar. It keeps its own position, so the text at the anchor
-// gets the meaning of every place that uses it. `anchors` can hold scalars from earlier parts of the file.
-function resolveScalarAliases(doc: Document, anchors = new Map<string, Scalar>()): void {
+// Aliases (`*name`) can refer to any earlier part of a file. A wildcard such as `user:*` is not an alias.
+const hasAlias = /(?:^|[\s,[{:])\*[^\s*"',\]}]/m;
+
+// Replace aliases (`*name`) with the anchored node, and add the fields of merged maps (`<<: *name`). Nodes keep their own
+// position, so the text at the anchor gets the meaning of every place that uses it. Returns the nodes that are shared.
+function resolveAliases(doc: Document): Node[] {
+  const anchors = new Map<string, Node>();
+  const shared = new Set<Node>();
+  const mergingMaps: YAMLMap[] = [];
   visit(doc, {
-    Scalar: (_, node) => {
+    Pair: (_, pair, path) => {
+      const parent = path[path.length - 1];
+      if (isScalar(pair.key) && pair.key.value === "<<" && isMap(parent)) mergingMaps.push(parent);
+    },
+    Value: (_, node) => {
       if (node.anchor) anchors.set(node.anchor, node);
     },
-    Alias: (_, node) => anchors.get(node.source),
+    Alias: (key, node, path) => {
+      const target = anchors.get(node.source);
+      const parent = path[path.length - 1];
+      if (!target) return;
+      shared.add(target);
+      // Set the node here, because `visit` would continue with a returned one, and that could contain itself.
+      if (isPair(parent)) {
+        if (key === "key") parent.key = target;
+        else parent.value = target;
+      } else if ((isMap(parent) || isSeq(parent)) && typeof key === "number") {
+        parent.items[key] = target as never;
+      }
+    },
   });
+  for (const map of mergingMaps) {
+    const merged = map.items.find(({ key }) => isScalar(key) && key.value === "<<")?.value;
+    for (const source of isSeq(merged) ? merged.items : [merged]) {
+      if (!isMap(source) || source === map) continue;
+      for (const pair of [...source.items]) {
+        if (!map.has(pair.key)) map.items.push(pair);
+      }
+    }
+  }
+  return [...shared];
+}
+
+/** Returns the parts of a YAML text that are also used in other places, through aliases. */
+export function getAliasedSpans(text: string): { start: number; end: number }[] {
+  if (!hasAlias.test(text)) return [];
+  return resolveAliases(parseDocument(text)).flatMap(({ range }) =>
+    range ? [{ start: range[0], end: range[1] }] : [],
+  );
 }
 
 function getStringField(mapNode: unknown, field: string): string | undefined {
@@ -315,11 +355,7 @@ function collectTupleRefs(
       const condName = getScalarSpan(conditionNode.get("name", true), text);
       if (condName) {
         conditionRefs.push({ condition: condName.value, start: condName.start, end: condName.end });
-      }
-      // The name has no position when it is an alias from an earlier part of the file.
-      const condition = getStringField(conditionNode, "name");
-      if (condition) {
-        collectContextParamRefs(conditionNode.get("context", true), condition, text, contextParamRefs);
+        collectContextParamRefs(conditionNode.get("context", true), condName.value, text, contextParamRefs);
       }
     }
   }
@@ -383,7 +419,7 @@ function collectFileRef(mapNode: unknown, field: string, text: string, refs: Yam
 
 export function getYamlStoreInfo(text: string): YamlStoreInfo {
   const yamlDoc = parseDocument(text, { keepSourceTokens: true });
-  resolveScalarAliases(yamlDoc);
+  if (hasAlias.test(text)) resolveAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { fileRefs: [], relationRefs: [], conditionRefs: [], contextParamRefs: [] };
 
   const modelSlice = extractModelSlice(yamlDoc, text);
@@ -482,11 +518,21 @@ function collectEntityNodes(nodes: unknown[], text: string, refs: StoreSymbolRef
     const end = span.end - quoteLength;
     const content = text.slice(start, end);
     const prefix = /^[^:]+:/.exec(span.value)?.[0];
-    if (!prefix || !content.startsWith(prefix)) continue;
+    if (!prefix) continue;
     const relation = /^[^#]*(#.+)$/s.exec(span.value.slice(prefix.length))?.[1] ?? "";
-    // Without its relation, the entity still refers to the type.
-    const value = content.endsWith(relation) ? prefix + relation : prefix;
-    collectEntityRefs(value, (index) => (index < prefix.length ? start + index : end - (value.length - index)), refs);
+    const value = prefix + relation;
+    const isTypeEscaped = !content.startsWith(prefix);
+    const isRelationEscaped = !content.endsWith(relation);
+    const entityRefs = createStoreSymbolRefs();
+    collectEntityRefs(
+      value,
+      (index) => (index < prefix.length ? start + index : end - (value.length - index)),
+      entityRefs,
+    );
+    // A name with escapes has no exact position, so the whole value stands for it.
+    const whole = { start: span.start, end: span.end };
+    refs.typeRefs.push(...entityRefs.typeRefs.map((ref) => (isTypeEscaped ? { ...ref, ...whole } : ref)));
+    refs.relationRefs.push(...entityRefs.relationRefs.map((ref) => (isRelationEscaped ? { ...ref, ...whole } : ref)));
   }
 }
 
@@ -512,7 +558,7 @@ export function getStoreReferenceInfo(text: string, storeInfo: YamlStoreInfo): S
   };
   const tupleFiles = new Set<string>();
   const yamlDoc = parseDocument(text);
-  resolveScalarAliases(yamlDoc);
+  if (hasAlias.test(text)) resolveAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { ...refs, tupleFiles: [] };
 
   const addTupleFile = (path: string | undefined) => {
@@ -681,7 +727,11 @@ function* getTupleChunks(path: string, text: string): Generator<TupleChunk> {
     for (const line of text.matchAll(/[^\r\n]+/g)) yield { source: `[${line[0]}]`, offset: line.index - 1 };
   } else if (/\.json$/i.test(path) && /^\s*\[/.test(text)) {
     yield* getJsonTupleChunks(text);
-  } else if (!/\.json$/i.test(path) && /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)) {
+  } else if (
+    !/\.json$/i.test(path) &&
+    !hasAlias.test(text) &&
+    /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)
+  ) {
     yield* getYamlTupleChunks(text);
   } else {
     yield { source: text, offset: 0 };
@@ -745,16 +795,11 @@ export async function getTupleFileRefs(
   const refs = createStoreSymbolRefs();
   if (!/\.(?:json|jsonl|ya?ml)$/i.test(path)) return refs;
 
-  const anchors = new Map<string, Scalar>();
   for (const { source, offset } of getTupleChunks(path, text)) {
     await pause();
     const chunkRefs = createStoreSymbolRefs();
     const tupleDoc = parseDocument(source);
-    if (/[&*]/.test(source)) {
-      resolveScalarAliases(tupleDoc, anchors);
-      // Later chunks can use the values of these anchors, but not their positions in this chunk.
-      for (const [name, { value }] of anchors) anchors.set(name, new Scalar(value));
-    }
+    if (hasAlias.test(source)) resolveAliases(tupleDoc);
     const tuples = tupleDoc.contents;
     collectTupleRefs(tuples, source, chunkRefs.relationRefs, chunkRefs.conditionRefs, chunkRefs.contextParamRefs);
     collectTupleEntityRefs(tuples, source, chunkRefs);

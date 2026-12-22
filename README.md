@@ -45,6 +45,7 @@ The extension currently offers these core features, with more to come.
 - Clickable file links for `model_file`, `tuple_file`, and `fga.mod` `contents` paths
 - Go to Definition for type, relation, and condition references within OpenFGA files (including across modules in `fga.mod` projects), as well as the `model` section, test `assertions`, `tuples[].relation`, `condition.name`, and `context` parameters of a `.fga.yaml` file (supporting inline `model` and external `model_file`, including `fga.mod`)
 - Find All References for types, relations, conditions, and condition parameters, across `fga.mod` modules, the `.fga.yaml` store files that use the model, and their tuple files (`.yaml`, `.json`, `.jsonl`, and `.csv`)
+- Rename Symbol for types, relations, conditions, and condition parameters, in the same files as Find All References. It is refused when the new name is not valid, or when it would change what the model or the tuples mean
 - Hover previews for relation and condition references within OpenFGA files (including clickable `type` links for cross-type/multi-type `from` references and clickable `module` links for cross-module types, relations, and conditions in `fga.mod` models) and `.fga.yaml` files (`model` section, test `assertions`, `tuples[].relation`, `condition.name`, and `context` parameters)
 - A unique theme for OpenFGA for VS Code
   - Once installed, go to your extensions

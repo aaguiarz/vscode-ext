@@ -18,6 +18,8 @@ import {
   DocumentDiagnosticParams,
   LSPErrorCodes,
   ResponseError,
+  TextDocumentEdit,
+  WorkspaceEdit,
 } from "vscode-languageserver";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -57,9 +59,10 @@ import {
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
 import { CancellationError, evictTupleFileRefs, findReferences } from "./references";
+import { RenameError, RenameFiles, prepareRename, renameSymbol } from "./rename";
 import { URI, Utils } from "vscode-uri";
 
-import { clientUtils } from "./client-utils";
+import { MissingFileError, clientUtils } from "./client-utils";
 import { AuthorizationModel } from "@openfga/sdk";
 
 export function startServer(connection: _Connection) {
@@ -74,6 +77,7 @@ export function startServer(connection: _Connection) {
 
   let hasConfigurationCapability = false;
   let hasWorkspaceFolderCapability = false;
+  let hasDocumentChangesCapability = false;
   let hasDiagnosticRelatedInformationCapability = false;
 
   connection.onInitialize((params: InitializeParams) => {
@@ -85,6 +89,7 @@ export function startServer(connection: _Connection) {
     // If not, we fall back using global settings.
     hasConfigurationCapability = !!(capabilities.workspace && !!capabilities.workspace.configuration);
     hasWorkspaceFolderCapability = !!(capabilities.workspace && !!capabilities.workspace.workspaceFolders);
+    hasDocumentChangesCapability = !!capabilities.workspace?.workspaceEdit?.documentChanges;
     hasDiagnosticRelatedInformationCapability = !!(
       capabilities.textDocument &&
       capabilities.textDocument.publishDiagnostics &&
@@ -98,6 +103,7 @@ export function startServer(connection: _Connection) {
         documentSymbolProvider: true,
         definitionProvider: true,
         referencesProvider: true,
+        renameProvider: capabilities.textDocument?.rename?.prepareSupport ? { prepareProvider: true } : true,
         documentLinkProvider: {
           resolveProvider: false,
         },
@@ -466,36 +472,135 @@ export function startServer(connection: _Connection) {
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
   });
 
+  const getOpenStores = () =>
+    documents
+      .all()
+      .filter(({ languageId }) => languageId === "yaml-store-openfga")
+      .map(({ uri }) => uri);
+
+  // Reads the current text of files. Each one is read only once per request, because stores can share files.
+  const createCurrentFileReader = (
+    getOpenDocument = (uri: string) => documents.get(uri),
+    onUnreadable?: (uri: string) => void,
+  ): ReadExternalFile => {
+    const files = new Map<string, ReturnType<ReadExternalFile>>();
+    return async (baseUri, relativePath) => {
+      const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
+      const openDoc = getOpenDocument(key);
+      if (openDoc) return { uri: URI.parse(key), document: openDoc };
+      const file =
+        files.get(key) ??
+        clientRequests.getCurrentFileContents(baseUri, relativePath).then(
+          ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
+          (err) => {
+            if (!(err instanceof MissingFileError)) onUnreadable?.(key);
+            return undefined;
+          },
+        );
+      files.set(key, file);
+      return file;
+    };
+  };
+
+  // Report the expected errors of a symbol search in a way that the client understands.
+  const answerSymbolRequest = async <T>(answer: () => Promise<T>): Promise<T | ResponseError> => {
+    try {
+      return await answer();
+    } catch (err) {
+      if (err instanceof CancellationError) {
+        return new ResponseError(LSPErrorCodes.RequestCancelled, "The request was cancelled");
+      }
+      if (err instanceof RenameError) return new ResponseError(LSPErrorCodes.RequestFailed, err.message);
+      throw err;
+    }
+  };
+
   connection.onReferences(async ({ textDocument, position, context }, token) => {
     const doc = documents.get(textDocument.uri);
     if (!doc) return [];
-    // Stores can share a tuple file, so each one is read only once per request.
-    const tupleFiles = new Map<string, ReturnType<ReadExternalFile>>();
-    const readTupleFile: ReadExternalFile = (baseUri, relativePath) => {
-      const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
-      const file =
-        tupleFiles.get(key) ??
-        clientRequests.getCurrentFileContents(baseUri, relativePath).then(
-          ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
-          () => undefined,
-        );
-      tupleFiles.set(key, file);
-      return file;
+    const files = {
+      readExternalFile,
+      readTupleFile: createCurrentFileReader(),
+      listStoreFiles: async () => {
+        const storeFiles = await clientRequests.findStoreFiles().catch((err) => {
+          // Open stores are still searched
+          console.error(`Unable to list store files: ${err}`);
+          return [];
+        });
+        return [...getOpenStores(), ...storeFiles];
+      },
     };
-    const listStoreFiles = async () => {
-      const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
-      return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
-    };
-    try {
-      const files = { readExternalFile, readTupleFile, listStoreFiles };
-      return await findReferences(doc, position, context.includeDeclaration, files, token);
-    } catch (err) {
-      if (err instanceof CancellationError) {
-        return new ResponseError(LSPErrorCodes.RequestCancelled, "Find All References was cancelled");
-      }
-      throw err;
-    }
+    return answerSymbolRequest(() => findReferences(doc, position, context.includeDeclaration, files, token));
   });
+
+  // Edits need exact positions, so a rename does not use cached files. It works on copies of the open documents, because
+  // these can change in the meantime.
+  const createRenameFiles = () => {
+    const copies = new Map<string, TextDocument>();
+    const getCopy = (uri: string): TextDocument | undefined => {
+      const doc = documents.get(uri);
+      const copy = copies.get(uri) ?? (doc && TextDocument.create(doc.uri, doc.languageId, doc.version, doc.getText()));
+      if (copy) copies.set(uri, copy);
+      return copy;
+    };
+    const unreadableFiles = new Set<string>();
+    const readFiles = new Set<string>();
+    const readFile = createCurrentFileReader(getCopy, (uri) => unreadableFiles.add(uri));
+    const trackedReadFile: ReadExternalFile = (baseUri, relativePath) => {
+      readFiles.add(Utils.resolvePath(baseUri, "..", relativePath).toString());
+      return readFile(baseUri, relativePath);
+    };
+    const files: RenameFiles = {
+      readExternalFile: trackedReadFile,
+      readTupleFile: trackedReadFile,
+      listStoreFiles: async () => {
+        const storeFiles = await clientRequests.findStoreFiles().catch((err) => {
+          console.error(`Unable to list store files: ${err}`);
+          throw new RenameError("Cannot rename: the stores of the workspace cannot be listed.");
+        });
+        return [...getOpenStores(), ...storeFiles];
+      },
+      isUnreadable: (uri) => unreadableFiles.has(uri),
+    };
+    // Edits are only correct for the text that was searched, so no file can have changed since then.
+    const checkUnchanged = (before: Map<string, number>, after: Map<string, number>) => {
+      const isChanged = (uri: string) => {
+        const copy = copies.get(uri);
+        if (copy) return documents.get(uri)?.version !== copy.version;
+        // The first version of a document that was just opened has the text of the file
+        return after.get(uri) !== before.get(uri) && !(before.get(uri) === undefined && after.get(uri) === 1);
+      };
+      const changed = [...copies.keys(), ...readFiles].find(isChanged);
+      if (changed) {
+        throw new RenameError(`${Utils.basename(URI.parse(changed))} changed during the rename. Please try again.`);
+      }
+    };
+    return { files, getCopy, checkUnchanged };
+  };
+
+  connection.onPrepareRename(({ textDocument, position }, token) =>
+    answerSymbolRequest(async () => {
+      const { files, getCopy } = createRenameFiles();
+      const doc = getCopy(textDocument.uri);
+      return (doc && (await prepareRename(doc, position, files, token))) ?? null;
+    }),
+  );
+
+  connection.onRenameRequest(({ textDocument, position, newName }, token) =>
+    answerSymbolRequest(async (): Promise<WorkspaceEdit | null> => {
+      const { files, getCopy, checkUnchanged } = createRenameFiles();
+      const doc = getCopy(textDocument.uri);
+      const versions = await clientRequests.getOpenVersions();
+      const changes = doc && (await renameSymbol(doc, position, newName.trim(), files, token));
+      if (!changes) return null;
+      const currentVersions = await clientRequests.getOpenVersions();
+      checkUnchanged(versions, currentVersions);
+      const documentChanges = Object.entries(changes).map(([uri, edits]) =>
+        TextDocumentEdit.create({ uri, version: currentVersions.get(uri) ?? null }, edits),
+      );
+      return hasDocumentChangesCapability ? { documentChanges } : { changes };
+    }),
+  );
 
   connection.onDocumentLinks(({ textDocument }) => {
     const doc = documents.get(textDocument.uri);

@@ -10,13 +10,27 @@ export interface ReadFileFunction {
 export const findStoreFiles = async (): Promise<string[]> =>
   (await workspace.findFiles("**/*.{fga,openfga}.yaml", "**/node_modules/**")).map((uri) => uri.toString());
 
-// Returns the text of an open file, which can have unsaved changes, or else the saved text. The server is only notified
+// Returns the text of an open file, which can have unsaved changes, or else the saved text, or null without a file. The server is only notified
 // about edits of OpenFGA files, but models also refer to tuples in JSON, YAML, and CSV files.
-export const getCurrentFileContents = async (uri: string): Promise<string> => {
+export const getCurrentFileContents = async (uri: string): Promise<string | null> => {
   const fileUri = Uri.parse(uri);
   const document = workspace.textDocuments.find((doc) => doc.uri.toString() === fileUri.toString());
-  return document?.getText() ?? new TextDecoder("utf8").decode(await workspace.fs.readFile(fileUri));
+  if (document) return document.getText();
+  try {
+    return new TextDecoder("utf8").decode(await workspace.fs.readFile(fileUri));
+  } catch (err) {
+    const exists = await workspace.fs.stat(fileUri).then(
+      () => true,
+      () => false,
+    );
+    if (exists) throw err;
+    return null;
+  }
 };
+
+// Lets the server detect edits of files that are not synchronized with it.
+export const getOpenVersions = (): Record<string, number> =>
+  Object.fromEntries(workspace.textDocuments.map(({ uri, version }) => [uri.toString(), version]));
 
 // Extensions of tuple files are accepted in any case, but globs can be case-sensitive.
 const tupleFileGlobs = ["yaml", "yml", "json", "jsonl", "csv"].map(

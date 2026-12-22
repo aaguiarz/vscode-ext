@@ -1,0 +1,11 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type team
+    relations
+      define member: [user]
+tuples:
+  - user: "team:a#memb\u0065r"
+    relation: other
+    object: team:b

@@ -1,0 +1,2 @@
+model_file: ./does-not-exist.fga
+tuple_file: ./shared-c.json

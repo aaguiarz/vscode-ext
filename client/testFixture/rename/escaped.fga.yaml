@@ -1,0 +1,11 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type folder
+    relations
+      define viewer: [user]
+tuples:
+  - user: user:anne
+    relation: "view\u0065r"
+    object: folder:1

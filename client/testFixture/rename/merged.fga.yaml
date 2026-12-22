@@ -1,0 +1,17 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type folder
+    relations
+      define viewer: [user]
+  type drive
+    relations
+      define viewer: [user]
+tuples:
+  - &base
+    user: user:anne
+    relation: viewer
+    object: folder:1
+  - <<: *base
+    object: drive:1

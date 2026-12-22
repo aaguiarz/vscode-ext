@@ -1,0 +1,10 @@
+model
+  schema 1.1
+
+type user
+
+type folder
+  relations
+    define viewer: [user]
+    define editor: viewer or
+    define stray: viewer from nowhere

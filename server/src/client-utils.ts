@@ -4,6 +4,9 @@ import { TextDocument } from "vscode-languageserver-textdocument";
 
 import { URI, Utils } from "vscode-uri";
 
+/** Thrown when a file does not exist, unlike one that exists but cannot be read. */
+export class MissingFileError extends Error {}
+
 export const clientUtils = (connection: _Connection, documents: TextDocuments<TextDocument>) => {
   // Every file that was looked up, even when it did not exist, in lower case because file systems may ignore case.
   const requestedFiles = new Set<string>();
@@ -39,14 +42,13 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     }
   };
 
-  const findStoreFiles = async (): Promise<string[]> => {
-    try {
-      return await connection.sendRequest("findStoreFiles");
-    } catch (err) {
-      // Clients other than this extension may not support the request; open store files are still searched.
-      console.error(`Unable to list store files: ${err}`);
-      return [];
-    }
+  // Clients other than this extension may not support this request.
+  const findStoreFiles = (): Promise<string[]> => connection.sendRequest("findStoreFiles");
+
+  /** Returns the versions of all open documents by URI, also of the ones that are not synchronized with the server. */
+  const getOpenVersions = async (): Promise<Map<string, number>> => {
+    const versions: Record<string, number> | null = await connection.sendRequest("getOpenVersions");
+    return new Map(Object.entries(versions ?? {}).map(([uri, version]) => [URI.parse(uri).toString(), version]));
   };
 
   /**
@@ -58,7 +60,8 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     if (supportsCurrentContents && !documents.get(uri.toString())) {
       requestedFiles.add(uri.toString().toLowerCase());
       try {
-        const text: string = await connection.sendRequest("getCurrentFileContents", uri.toString());
+        const text: string | null = await connection.sendRequest("getCurrentFileContents", uri.toString());
+        if (text === null) throw new MissingFileError(uri.toString());
         return { contents: text.replace(/^\uFEFF/, ""), uri };
       } catch (err) {
         if (!(err instanceof ResponseError) || err.code !== ErrorCodes.MethodNotFound) throw err;
@@ -77,5 +80,5 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     );
   };
 
-  return { getFileContents, getFileUp, findStoreFiles, getCurrentFileContents, isRelevantFile };
+  return { getFileContents, getFileUp, findStoreFiles, getOpenVersions, getCurrentFileContents, isRelevantFile };
 };

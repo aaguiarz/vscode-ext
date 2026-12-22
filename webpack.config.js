@@ -85,6 +85,7 @@ const nodeClientConfig = {
     "test/hover.test": "./src/test/hover.test.ts",
     "test/file-changes.node.test": "./src/test/file-changes.node.test.ts",
     "test/references.test": "./src/test/references.test.ts",
+    "test/rename.test": "./src/test/rename.test.ts",
     "test/index.node": "./src/test/index.node.ts",
     "test/runTest": "./src/test/runTest.ts",
   },
