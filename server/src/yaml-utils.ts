@@ -315,7 +315,11 @@ function collectTupleRefs(
       const condName = getScalarSpan(conditionNode.get("name", true), text);
       if (condName) {
         conditionRefs.push({ condition: condName.value, start: condName.start, end: condName.end });
-        collectContextParamRefs(conditionNode.get("context", true), condName.value, text, contextParamRefs);
+      }
+      // The name has no position when it is an alias from an earlier part of the file.
+      const condition = getStringField(conditionNode, "name");
+      if (condition) {
+        collectContextParamRefs(conditionNode.get("context", true), condition, text, contextParamRefs);
       }
     }
   }

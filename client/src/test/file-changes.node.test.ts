@@ -146,6 +146,28 @@ suite("Language server requests", () => {
     assert.strictEqual(((await findReferences().response).result as unknown[]).length, 2);
   });
 
+  test("Resolves condition names that are anchored in an earlier part of a tuple file", async () => {
+    const count = 60;
+    const tuple = (name: string) =>
+      `- user: user:anne\n  relation: viewer\n  object: folder:1\n  condition:\n    name: ${name}\n    context:\n      x: 1\n`;
+    files[`${root}/aliases.yaml`] = tuple("&name positive") + tuple("*name").repeat(count - 1);
+    const uri = `${root}/aliases.fga.yaml`;
+    const condition = "condition positive(x: int) {\n  x > 0\n}\n";
+    const text = `tuple_file: ./aliases.yaml\nmodel: |\n${(model + condition).replace(/^(?=.)/gm, "  ")}`;
+    send({
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri, languageId: "yaml-store-openfga", version: 1, text } },
+    });
+    const { response } = request("textDocument/references", {
+      textDocument: { uri },
+      position: { line: 8, character: "  condition positive(".length },
+      context: { includeDeclaration: true },
+    });
+    const locations = (await response).result as { uri: string }[];
+    assert.strictEqual(locations.filter((location) => location.uri.endsWith("/aliases.yaml")).length, count);
+    assert.strictEqual(locations.length, count + 2);
+  });
+
   test("Ignores changes to files that it does not use", async () => {
     files[`${root}/tuples.json`] = "[]";
     const change = async (name: string) => {
