@@ -57,6 +57,7 @@ import {
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
 import { CancellationError, evictTupleFileRefs, findReferences } from "./references";
+import { RenameError, prepareRename, renameSymbol } from "./rename";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -98,6 +99,7 @@ export function startServer(connection: _Connection) {
         documentSymbolProvider: true,
         definitionProvider: true,
         referencesProvider: true,
+        renameProvider: capabilities.textDocument?.rename?.prepareSupport ? { prepareProvider: true } : true,
         documentLinkProvider: {
           resolveProvider: false,
         },
@@ -466,35 +468,67 @@ export function startServer(connection: _Connection) {
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
   });
 
-  connection.onReferences(async ({ textDocument, position, context }, token) => {
-    const doc = documents.get(textDocument.uri);
-    if (!doc) return [];
-    // Stores can share a tuple file, so each one is read only once per request.
-    const tupleFiles = new Map<string, ReturnType<ReadExternalFile>>();
-    const readTupleFile: ReadExternalFile = (baseUri, relativePath) => {
+  const listStoreFiles = async () => {
+    const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
+    return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
+  };
+
+  // Reads the current text of files. Each one is read only once per request, because stores can share files.
+  const createCurrentFileReader = (): ReadExternalFile => {
+    const files = new Map<string, ReturnType<ReadExternalFile>>();
+    return async (baseUri, relativePath) => {
       const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
+      const openDoc = documents.get(key);
+      if (openDoc) return { uri: URI.parse(key), document: openDoc };
       const file =
-        tupleFiles.get(key) ??
+        files.get(key) ??
         clientRequests.getCurrentFileContents(baseUri, relativePath).then(
           ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
           () => undefined,
         );
-      tupleFiles.set(key, file);
+      files.set(key, file);
       return file;
     };
-    const listStoreFiles = async () => {
-      const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
-      return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
-    };
+  };
+
+  // Report the expected errors of a symbol search in a way that the client understands.
+  const answerSymbolRequest = async <T>(answer: () => Promise<T>): Promise<T | ResponseError> => {
     try {
-      const files = { readExternalFile, readTupleFile, listStoreFiles };
-      return await findReferences(doc, position, context.includeDeclaration, files, token);
+      return await answer();
     } catch (err) {
       if (err instanceof CancellationError) {
-        return new ResponseError(LSPErrorCodes.RequestCancelled, "Find All References was cancelled");
+        return new ResponseError(LSPErrorCodes.RequestCancelled, "The request was cancelled");
       }
+      if (err instanceof RenameError) return new ResponseError(LSPErrorCodes.RequestFailed, err.message);
       throw err;
     }
+  };
+
+  connection.onReferences(async ({ textDocument, position, context }, token) => {
+    const doc = documents.get(textDocument.uri);
+    if (!doc) return [];
+    const files = { readExternalFile, readTupleFile: createCurrentFileReader(), listStoreFiles };
+    return answerSymbolRequest(() => findReferences(doc, position, context.includeDeclaration, files, token));
+  });
+
+  // Edits need exact positions, so a rename does not use cached files.
+  const createRenameFiles = () => {
+    const readFile = createCurrentFileReader();
+    return { readExternalFile: readFile, readTupleFile: readFile, listStoreFiles };
+  };
+
+  connection.onPrepareRename(async ({ textDocument, position }, token) => {
+    const doc = documents.get(textDocument.uri);
+    if (!doc) return null;
+    return answerSymbolRequest(async () => (await prepareRename(doc, position, createRenameFiles(), token)) ?? null);
+  });
+
+  connection.onRenameRequest(async ({ textDocument, position, newName }, token) => {
+    const doc = documents.get(textDocument.uri);
+    if (!doc) return null;
+    return answerSymbolRequest(
+      async () => (await renameSymbol(doc, position, newName.trim(), createRenameFiles(), token)) ?? null,
+    );
   });
 
   connection.onDocumentLinks(({ textDocument }) => {

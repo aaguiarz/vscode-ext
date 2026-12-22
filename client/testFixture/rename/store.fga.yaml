@@ -1,0 +1,19 @@
+model_file: ./model.fga
+tuple_file: ./tuples.json
+tuples:
+  - user: team:a#member
+    relation: viewer
+    object: folder:1
+    condition:
+      name: in_office
+      context:
+        hours: ["a"]
+tests:
+  - name: rename
+    check:
+      - user: user:anne
+        object: folder:1
+        context:
+          ip: "a"
+        assertions:
+          viewer: true

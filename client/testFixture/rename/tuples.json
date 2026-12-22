@@ -1,0 +1,4 @@
+[
+  { "user": "user:anne", "relation": "viewer", "object": "folder:2" },
+  { "user": "user:anne", "relation": "reader", "object": "drive:2" }
+]

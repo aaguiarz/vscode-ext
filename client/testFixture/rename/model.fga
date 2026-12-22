@@ -1,0 +1,35 @@
+model
+  schema 1.1
+
+type user
+
+type team
+  relations
+    define member: [user]
+    define guest: [user]
+
+type folder
+  relations
+    define viewer: [user, team#member with in_office]
+    define reader: [user]
+
+type drive
+  relations
+    define reader: [user]
+    define archiver: [user]
+
+type document
+  relations
+    define parent: [folder, drive]
+    define owner: [team, org]
+    define can_view: viewer from parent
+    define can_read: reader from parent
+    define can_edit: member from owner
+
+type org
+  relations
+    define member: [user]
+
+condition in_office(ip: string, hours: list<string>) {
+  hours.exists(hour, hour == ip) && ip != "ip"
+}

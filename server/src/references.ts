@@ -32,7 +32,7 @@ type ModelSource = { document: TextDocument; slice: TextSlice };
  * A place where a symbol is written. It can stand for several symbols: `viewer` in `viewer from parent` is a relation
  * of every type that `parent` allows.
  */
-type Occurrence = Span & { document: TextDocument; symbols: string[]; isDeclaration: boolean };
+export type Occurrence = Span & { document: TextDocument; symbols: string[]; isDeclaration: boolean };
 
 type ModelOccurrences = {
   occurrences: Occurrence[];
@@ -40,6 +40,16 @@ type ModelOccurrences = {
   paramConditions: Map<string, string[]>;
   /** Symbols that the definition of each relation refers to. */
   dependencies: Map<string, string[]>;
+  declared: Set<string>;
+};
+
+/** `declared` has the symbols of the occurrence that its model declares. */
+export type FoundOccurrence = Occurrence & { declared: string[] };
+
+export type SymbolSearch = {
+  /** What the document has at the searched position. */
+  origin: FoundOccurrence[];
+  found: FoundOccurrence[];
 };
 
 // Names cannot contain whitespace, so it is safe as a separator.
@@ -48,7 +58,7 @@ const relationSymbol = (type: string, name: string) => `relation ${type} ${name}
 const conditionSymbol = (name: string) => `condition ${name}`;
 const paramSymbol = (condition: string, name: string) => `param ${condition} ${name}`;
 
-function normalizeUri(uri: string): string {
+export function normalizeUri(uri: string): string {
   return URI.parse(uri).toString();
 }
 
@@ -167,7 +177,8 @@ function getModelOccurrences(sources: ModelSource[]): ModelOccurrences {
       }
     }
   }
-  return { occurrences, paramConditions, dependencies };
+  const declared = new Set(occurrences.filter((item) => item.isDeclaration).flatMap(({ symbols }) => symbols));
+  return { occurrences, paramConditions, dependencies, declared };
 }
 
 // Finds the conditions declaring a context parameter that the query can evaluate, directly or through other relations.
@@ -323,17 +334,20 @@ export type ReferenceFiles = {
   listStoreFiles: () => Promise<string[]>;
 };
 
+function addDeclared(occurrences: Occurrence[], { declared }: ModelOccurrences): FoundOccurrence[] {
+  return occurrences.map((item) => ({ ...item, declared: item.symbols.filter((symbol) => declared.has(symbol)) }));
+}
+
 /**
- * Finds the references to the symbol at `position` in its model, and in the store files that use the model together
+ * Finds the symbol at `position` everywhere in its model, and in the store files that use the model together
  * with their tuple files. Throws a `CancellationError` when `token` is cancelled.
  */
-export async function findReferences(
+export async function searchSymbol(
   document: TextDocument,
   position: Position,
-  includeDeclaration: boolean,
   { readExternalFile, readTupleFile, listStoreFiles }: ReferenceFiles,
-  token: CancellationToken = CancellationToken.None,
-): Promise<Location[]> {
+  token: CancellationToken,
+): Promise<SymbolSearch> {
   const pause = createPause(token);
   const loadTupleFileRefs = createTupleFileRefsLoader(pause);
   await pause();
@@ -358,17 +372,20 @@ export async function findReferences(
 
   const offset = document.offsetAt(position);
   const documentUri = normalizeUri(document.uri);
-  const selected = new Set(
-    occurrences
-      .filter((item) => spanContains(item, offset, true) && normalizeUri(item.document.uri) === documentUri)
-      .flatMap(({ symbols }) => symbols),
+  const origin = addDeclared(
+    occurrences.filter((item) => spanContains(item, offset, true) && normalizeUri(item.document.uri) === documentUri),
+    model,
   );
-  let found = occurrences.filter(({ symbols }) => symbols.some((symbol) => selected.has(symbol)));
+  const selected = new Set(origin.flatMap(({ symbols }) => symbols));
+  let found = addDeclared(
+    occurrences.filter(({ symbols }) => symbols.some((symbol) => selected.has(symbol))),
+    model,
+  );
   const declarations = found
     .filter(({ isDeclaration }) => isDeclaration)
     .map((item) => ({ uri: normalizeUri(item.document.uri), symbols: item.symbols }));
   const declarationUris = new Set(declarations.map(({ uri }) => uri));
-  if (!declarationUris.size) return [];
+  if (!declarationUris.size) return { origin, found: [] };
 
   // An inline model can only be used by its own store file.
   const isInlineModel = isStore && declarationUris.has(documentUri);
@@ -398,15 +415,27 @@ export async function findReferences(
           readTupleFile,
           loadTupleFileRefs,
         );
-        return modelOccurrences
+        const matching = modelOccurrences
           .concat(storeOccurrences)
           .filter(({ symbols }) => symbols.some((symbol) => storeSymbols.has(symbol)));
+        return addDeclared(matching, storeModel);
       }),
     );
     found = found.concat(foundInStores.flat());
     await pause();
   }
+  return { origin, found };
+}
 
+/** Finds the references to the symbol at `position`. Throws a `CancellationError` when `token` is cancelled. */
+export async function findReferences(
+  document: TextDocument,
+  position: Position,
+  includeDeclaration: boolean,
+  files: ReferenceFiles,
+  token: CancellationToken = CancellationToken.None,
+): Promise<Location[]> {
+  const { found } = await searchSymbol(document, position, files, token);
   const locations = new Map<string, Location>();
   for (const item of found) {
     if (item.isDeclaration && !includeDeclaration) continue;
