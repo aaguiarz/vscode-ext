@@ -1,0 +1,18 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type folder
+    relations
+      define viewer: [user with tagged]
+  condition tagged(tag: string) {
+    tag == "tagged"
+  }
+tuples:
+  - user: user:anne
+    relation: viewer
+    object: folder:1
+    condition:
+      name: &name tagged
+      context:
+        tag: *name

@@ -97,13 +97,15 @@ function findParamUsages(source: string, blockEnd: number, paramNames: string[],
   const names = new Set(paramNames);
   const body = code.slice(bodyIndex);
   const macroScopes = findMacroScopes(body);
-  // Skip field accesses (`other.name`) and function calls (`name(...)`).
-  return [...body.matchAll(/(?<![\w]|\.\s*)[A-Za-z_]\w*(?!\w|\s*\()/g)]
-    .filter(
-      ({ 0: name, index }) =>
-        names.has(name) &&
-        !macroScopes.some((scope) => scope.name === name && index >= scope.start && index < scope.end),
-    )
+  // Skip function calls (`name(...)`).
+  return [...body.matchAll(/(?<!\w)[A-Za-z_]\w*(?!\w|\s*\()/g)]
+    .filter(({ 0: name, index }) => {
+      if (!names.has(name)) return false;
+      const before = body.slice(0, index).trimEnd();
+      // After a value, a dot is a field access (`other.name`). Otherwise, it skips the variables of macros (`.name`).
+      if (before.endsWith(".")) return /(?:\bin|[^\w)\]}\s])\s*\.$/.test(before);
+      return !macroScopes.some((scope) => scope.name === name && index >= scope.start && index < scope.end);
+    })
     .map((match) => ({
       name: match[0],
       start: bodyStart + match.index,
@@ -449,6 +451,8 @@ export async function searchSymbol(
   return { origin, found, sources: allSources, stores };
 }
 
+type StoreUses = { storeUri: string; hasModel: boolean; occurrences: FoundOccurrence[] };
+
 /**
  * Finds what the text of `fileUris` means to stores other than `searchedStores`. These have other models, but can share
  * modules or tuple files.
@@ -458,11 +462,11 @@ export async function findUsesInOtherStores(
   searchedStores: Set<string>,
   { readExternalFile, readTupleFile, listStoreFiles }: ReferenceFiles,
   token: CancellationToken,
-): Promise<{ storeUri: string; occurrences: FoundOccurrence[] }[]> {
+): Promise<StoreUses[]> {
   const pause = createPause(token);
   const loadTupleFileRefs = createTupleFileRefsLoader(pause);
   const getModel = createModelLoader();
-  const uses: { storeUri: string; occurrences: FoundOccurrence[] }[] = [];
+  const uses: StoreUses[] = [];
   for (const storeUri of new Set((await listStoreFiles()).map(normalizeUri))) {
     if (searchedStores.has(storeUri)) continue;
     const uri = URI.parse(storeUri);
@@ -483,7 +487,7 @@ export async function findUsesInOtherStores(
     const occurrences = model.occurrences
       .concat(storeOccurrences)
       .filter((item) => fileUris.has(normalizeUri(item.document.uri)));
-    uses.push({ storeUri, occurrences: addDeclared(occurrences, model) });
+    uses.push({ storeUri, hasModel: sources.length > 0, occurrences: addDeclared(occurrences, model) });
   }
   await pause();
   return uses;

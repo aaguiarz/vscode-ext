@@ -1,0 +1,20 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type folder
+    relations
+      define viewer: [user]
+  type drive
+    relations
+      define viewer: [user]
+tests:
+  - name: aliases
+    check:
+      - user: user:anne
+        object: folder:1
+        assertions: &expected
+          viewer: true
+      - user: user:anne
+        object: drive:1
+        assertions: *expected

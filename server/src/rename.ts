@@ -13,10 +13,15 @@ import {
   normalizeUri,
   searchSymbol,
 } from "./references";
-import { getModFileContents } from "./yaml-utils";
+import { getAliasedSpans, getModFileContents, getYamlStoreInfo } from "./yaml-utils";
 
 /** Explains to the user why a symbol cannot be renamed. */
 export class RenameError extends Error {}
+
+export type RenameFiles = ReferenceFiles & {
+  /** Whether a file exists, but could not be read. */
+  isUnreadable: (uri: string) => boolean;
+};
 
 type RenameTarget = { symbol: string; name: string; origin: FoundOccurrence };
 
@@ -129,17 +134,36 @@ function checkSyntax(sources: ModelSource[]): void {
   }
 }
 
-// Stores with other models are not updated, so the edited text must not mean something to them.
+// The text of a YAML anchor is also used where its aliases are, even as plain data.
+function checkAliases(occurrences: FoundOccurrence[]): void {
+  const spans = new Map<TextDocument, ReturnType<typeof getAliasedSpans>>();
+  for (const item of occurrences) {
+    if (!/\.ya?ml$/i.test(URI.parse(item.document.uri).path)) continue;
+    const documentSpans = spans.get(item.document) ?? getAliasedSpans(item.document.getText());
+    spans.set(item.document, documentSpans);
+    if (documentSpans.some(({ start, end }) => item.start < end && item.end > start)) {
+      throw new RenameError(`Cannot rename: the name at ${describeLocation(item)} is shared through a YAML alias.`);
+    }
+  }
+}
+
+// Stores with other models are not updated, so the edited text must not mean something to them. Returns the stores.
 async function checkOtherStores(
   { symbol }: RenameTarget,
   occurrences: FoundOccurrence[],
   { stores }: SymbolSearch,
   files: ReferenceFiles,
   token: CancellationToken,
-): Promise<void> {
+): Promise<string[]> {
   const places = new Set(occurrences.map(getPlace));
   const editedUris = new Set(occurrences.map(({ document }) => normalizeUri(document.uri)));
-  for (const { storeUri, occurrences: uses } of await findUsesInOtherStores(editedUris, stores, files, token)) {
+  const otherStores = await findUsesInOtherStores(editedUris, stores, files, token);
+  for (const { storeUri, hasModel, occurrences: uses } of otherStores) {
+    if (!hasModel) {
+      throw new RenameError(
+        `Cannot rename ${describeSymbol(symbol)}: ${basename(storeUri)} uses the same files, and its model cannot be read.`,
+      );
+    }
     const use = uses.find((item) => item.declared.length > 0 && places.has(getPlace(item)));
     if (use) {
       throw new RenameError(
@@ -148,31 +172,43 @@ async function checkOtherStores(
       );
     }
   }
+  return otherStores.map(({ storeUri }) => storeUri);
 }
 
 type FailedRead = { uri: string; baseUri: string };
 
-// Files that could not be read may use the old name. Ignore the ones that only belong to other models.
+// Files that could not be read may use the old name. Ignore the ones that only belong to unrelated models.
 async function checkFailedReads(
   failedReads: FailedRead[],
   occurrences: FoundOccurrence[],
-  { stores }: SymbolSearch,
-  { readExternalFile, listStoreFiles }: ReferenceFiles,
+  relatedStores: string[],
+  { readExternalFile, listStoreFiles, isUnreadable }: RenameFiles,
 ): Promise<void> {
   if (!failedReads.length) return;
   const editedUris = new Set(occurrences.map(({ document }) => normalizeUri(document.uri)));
   const storeUris = new Set((await listStoreFiles()).map(normalizeUri));
-  const isInEditedModel = async (fgaModUri: string) => {
-    const uri = URI.parse(fgaModUri);
-    const fgaMod = await readExternalFile(uri, Utils.basename(uri));
-    return getModFileContents(fgaMod?.document.getText() ?? "").some((path) =>
-      editedUris.has(normalizeUri(Utils.resolvePath(uri, "..", path.replace(/\\/g, "/")).toString())),
-    );
+  const read = async (fileUri: string) => {
+    const uri = URI.parse(fileUri);
+    return (await readExternalFile(uri, Utils.basename(uri)))?.document.getText() ?? "";
   };
-  for (const { uri, baseUri } of failedReads) {
-    const isModule = baseUri.endsWith("/fga.mod") && !uri.endsWith("/fga.mod");
-    if (stores.has(baseUri) || storeUris.has(uri) || (isModule && (await isInEditedModel(baseUri)))) {
-      throw new RenameError(`Cannot rename: ${basename(uri)} cannot be read, and may use the old name.`);
+  const resolve = (baseUri: string, path: string) =>
+    normalizeUri(Utils.resolvePath(URI.parse(baseUri), "..", path.replace(/\\/g, "/")).toString());
+
+  const relatedFiles = new Set(relatedStores);
+  for (const storeUri of relatedStores) {
+    const { modelFile } = getYamlStoreInfo(await read(storeUri));
+    if (modelFile) relatedFiles.add(resolve(storeUri, modelFile));
+  }
+  const isRelated = async ({ uri, baseUri }: FailedRead) => {
+    if (relatedFiles.has(baseUri) || storeUris.has(uri)) return true;
+    // Folders are searched for an `fga.mod` file, and it is normal that most do not have one
+    if (uri.endsWith("/fga.mod")) return baseUri.endsWith("/_") && isUnreadable(uri);
+    if (!baseUri.endsWith("/fga.mod")) return false;
+    return getModFileContents(await read(baseUri)).some((path) => editedUris.has(resolve(baseUri, path)));
+  };
+  for (const failedRead of failedReads) {
+    if (await isRelated(failedRead)) {
+      throw new RenameError(`Cannot rename: ${basename(failedRead.uri)} cannot be read, and may use the old name.`);
     }
   }
 }
@@ -280,7 +316,7 @@ export async function renameSymbol(
   document: TextDocument,
   position: Position,
   newName: string,
-  files: ReferenceFiles,
+  files: RenameFiles,
   token: CancellationToken = CancellationToken.None,
 ): Promise<Record<string, TextEdit[]> | undefined> {
   const failedReads: FailedRead[] = [];
@@ -295,10 +331,11 @@ export async function renameSymbol(
       return file;
     };
   let storeFiles: Promise<string[]> | undefined;
-  const trackedFiles: ReferenceFiles = {
+  const trackedFiles: RenameFiles = {
     readExternalFile: trackFailures(files.readExternalFile),
     readTupleFile: trackFailures(files.readTupleFile),
     listStoreFiles: () => (storeFiles ??= files.listStoreFiles()),
+    isUnreadable: files.isUnreadable,
   };
   const search = await searchSymbol(document, position, trackedFiles, token);
   const target = getTarget(search);
@@ -311,8 +348,9 @@ export async function renameSymbol(
   }
   checkSyntax(search.sources);
   const occurrences = getOccurrencesToRename(search, target);
-  await checkOtherStores(target, occurrences, search, trackedFiles, token);
-  await checkFailedReads([...failedReads], occurrences, search, trackedFiles);
+  checkAliases(occurrences);
+  const otherStores = await checkOtherStores(target, occurrences, search, trackedFiles, token);
+  await checkFailedReads([...failedReads], occurrences, [...search.stores, ...otherStores], trackedFiles);
   await checkRenamed(document, target, newName, occurrences, files, token);
 
   const changes: Record<string, TextEdit[]> = {};

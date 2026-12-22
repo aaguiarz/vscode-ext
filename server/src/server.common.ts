@@ -59,10 +59,10 @@ import {
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
 import { CancellationError, evictTupleFileRefs, findReferences } from "./references";
-import { RenameError, prepareRename, renameSymbol } from "./rename";
+import { RenameError, RenameFiles, prepareRename, renameSymbol } from "./rename";
 import { URI, Utils } from "vscode-uri";
 
-import { clientUtils } from "./client-utils";
+import { MissingFileError, clientUtils } from "./client-utils";
 import { AuthorizationModel } from "@openfga/sdk";
 
 export function startServer(connection: _Connection) {
@@ -472,13 +472,17 @@ export function startServer(connection: _Connection) {
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
   });
 
-  const listStoreFiles = async (): Promise<string[]> => {
-    const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
-    return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
-  };
+  const getOpenStores = () =>
+    documents
+      .all()
+      .filter(({ languageId }) => languageId === "yaml-store-openfga")
+      .map(({ uri }) => uri);
 
   // Reads the current text of files. Each one is read only once per request, because stores can share files.
-  const createCurrentFileReader = (getOpenDocument = (uri: string) => documents.get(uri)): ReadExternalFile => {
+  const createCurrentFileReader = (
+    getOpenDocument = (uri: string) => documents.get(uri),
+    onUnreadable?: (uri: string) => void,
+  ): ReadExternalFile => {
     const files = new Map<string, ReturnType<ReadExternalFile>>();
     return async (baseUri, relativePath) => {
       const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
@@ -488,7 +492,10 @@ export function startServer(connection: _Connection) {
         files.get(key) ??
         clientRequests.getCurrentFileContents(baseUri, relativePath).then(
           ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
-          () => undefined,
+          (err) => {
+            if (!(err instanceof MissingFileError)) onUnreadable?.(key);
+            return undefined;
+          },
         );
       files.set(key, file);
       return file;
@@ -514,11 +521,14 @@ export function startServer(connection: _Connection) {
     const files = {
       readExternalFile,
       readTupleFile: createCurrentFileReader(),
-      listStoreFiles: () =>
-        listStoreFiles().catch((err) => {
+      listStoreFiles: async () => {
+        const storeFiles = await clientRequests.findStoreFiles().catch((err) => {
+          // Open stores are still searched
           console.error(`Unable to list store files: ${err}`);
           return [];
-        }),
+        });
+        return [...getOpenStores(), ...storeFiles];
+      },
     };
     return answerSymbolRequest(() => findReferences(doc, position, context.includeDeclaration, files, token));
   });
@@ -533,17 +543,39 @@ export function startServer(connection: _Connection) {
       if (copy) copies.set(uri, copy);
       return copy;
     };
-    const readFile = createCurrentFileReader(getCopy);
-    const files = { readExternalFile: readFile, readTupleFile: readFile, listStoreFiles };
-    // Files that are not synchronized have no known version.
-    const getVersion = (uri: string): number | null => {
-      const version = documents.get(uri)?.version ?? null;
-      if (version !== (copies.get(uri)?.version ?? null)) {
-        throw new RenameError(`${Utils.basename(URI.parse(uri))} changed during the rename. Please try again.`);
-      }
-      return version;
+    const unreadableFiles = new Set<string>();
+    const readFiles = new Set<string>();
+    const readFile = createCurrentFileReader(getCopy, (uri) => unreadableFiles.add(uri));
+    const trackedReadFile: ReadExternalFile = (baseUri, relativePath) => {
+      readFiles.add(Utils.resolvePath(baseUri, "..", relativePath).toString());
+      return readFile(baseUri, relativePath);
     };
-    return { files, getCopy, getVersion };
+    const files: RenameFiles = {
+      readExternalFile: trackedReadFile,
+      readTupleFile: trackedReadFile,
+      listStoreFiles: async () => {
+        const storeFiles = await clientRequests.findStoreFiles().catch((err) => {
+          console.error(`Unable to list store files: ${err}`);
+          throw new RenameError("Cannot rename: the stores of the workspace cannot be listed.");
+        });
+        return [...getOpenStores(), ...storeFiles];
+      },
+      isUnreadable: (uri) => unreadableFiles.has(uri),
+    };
+    // Edits are only correct for the text that was searched, so no file can have changed since then.
+    const checkUnchanged = (before: Map<string, number>, after: Map<string, number>) => {
+      const isChanged = (uri: string) => {
+        const copy = copies.get(uri);
+        if (copy) return documents.get(uri)?.version !== copy.version;
+        // The first version of a document that was just opened has the text of the file
+        return after.get(uri) !== before.get(uri) && !(before.get(uri) === undefined && after.get(uri) === 1);
+      };
+      const changed = [...copies.keys(), ...readFiles].find(isChanged);
+      if (changed) {
+        throw new RenameError(`${Utils.basename(URI.parse(changed))} changed during the rename. Please try again.`);
+      }
+    };
+    return { files, getCopy, checkUnchanged };
   };
 
   connection.onPrepareRename(({ textDocument, position }, token) =>
@@ -556,12 +588,15 @@ export function startServer(connection: _Connection) {
 
   connection.onRenameRequest(({ textDocument, position, newName }, token) =>
     answerSymbolRequest(async (): Promise<WorkspaceEdit | null> => {
-      const { files, getCopy, getVersion } = createRenameFiles();
+      const { files, getCopy, checkUnchanged } = createRenameFiles();
       const doc = getCopy(textDocument.uri);
+      const versions = await clientRequests.getOpenVersions();
       const changes = doc && (await renameSymbol(doc, position, newName.trim(), files, token));
       if (!changes) return null;
+      const currentVersions = await clientRequests.getOpenVersions();
+      checkUnchanged(versions, currentVersions);
       const documentChanges = Object.entries(changes).map(([uri, edits]) =>
-        TextDocumentEdit.create({ uri, version: getVersion(uri) }, edits),
+        TextDocumentEdit.create({ uri, version: currentVersions.get(uri) ?? null }, edits),
       );
       return hasDocumentChangesCapability ? { documentChanges } : { changes };
     }),

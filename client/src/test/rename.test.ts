@@ -139,6 +139,31 @@ suite("Rename Symbol", () => {
     await assertRefused(rename("broken.fga", 10, "viewer", "reader"), /this name: it is not defined/);
   });
 
+  test("Refuses to edit text that is shared through YAML aliases", async () => {
+    const shared = /is shared through a YAML alias|also refers to relation 'viewer' of type/;
+    for (const name of ["aliased-map.fga.yaml", "aliased-flow.fga.yaml", "merged.fga.yaml"]) {
+      // The model declares the relation of `folder` on line 7, and the one of `drive` on line 10
+      await assertRefused(rename(name, 7, "viewer", "reader"), shared);
+      await assertRefused(rename(name, 10, "viewer", "reader"), shared);
+    }
+    // The alias uses the name of the condition as the value of a parameter
+    await assertRefused(rename("aliased-data.fga.yaml", 8, "tagged", "marked"), shared);
+  });
+
+  test("Refuses when another store shares tuples and its model cannot be read", async () => {
+    await assertRefused(
+      rename("shared-c.fga.yaml", 7, "viewer", "reader"),
+      /shared-d\.fga\.yaml uses the same files, and its model cannot be read/,
+    );
+  });
+
+  test("Renames root-qualified parameters", async () => {
+    assert.deepStrictEqual(await rename("root.fga", 10, "ip:", "address"), [
+      "root.fga:10 condition valid(address: string, ips: list<string>) {",
+      'root.fga:11 .address != "" && ips.exists(ip, ip == .address) && "a" in ips',
+    ]);
+  });
+
   test("Accepts any valid name", async () => {
     assert.ok((await rename("model.fga", 11, "folder", "example_user")).includes("model.fga:11 type example_user"));
   });

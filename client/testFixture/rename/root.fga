@@ -1,0 +1,12 @@
+model
+  schema 1.1
+
+type user
+
+type folder
+  relations
+    define viewer: [user with valid]
+
+condition valid(ip: string, ips: list<string>) {
+  .ip != "" && ips.exists(ip, ip == .ip) && "a" in ips
+}

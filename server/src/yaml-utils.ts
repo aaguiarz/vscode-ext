@@ -256,16 +256,55 @@ function getScalarSpan(node: unknown, text: string): { value: string; start: num
   return { value: node.value, start, end };
 }
 
-// Replace aliases of scalars (`*name`) with the anchored scalar. It keeps its own position, so the text at the anchor
-// gets the meaning of every place that uses it.
-function resolveScalarAliases(doc: Document): void {
-  const anchors = new Map<string, Scalar>();
+// Aliases (`*name`) can refer to any earlier part of a file. A wildcard such as `user:*` is not an alias.
+const hasAlias = /(?:^|[\s,[{:])\*[^\s*"',\]}]/m;
+
+// Replace aliases (`*name`) with the anchored node, and add the fields of merged maps (`<<: *name`). Nodes keep their own
+// position, so the text at the anchor gets the meaning of every place that uses it. Returns the nodes that are shared.
+function resolveAliases(doc: Document): Node[] {
+  const anchors = new Map<string, Node>();
+  const shared = new Set<Node>();
+  const mergingMaps: YAMLMap[] = [];
   visit(doc, {
-    Scalar: (_, node) => {
+    Pair: (_, pair, path) => {
+      const parent = path[path.length - 1];
+      if (isScalar(pair.key) && pair.key.value === "<<" && isMap(parent)) mergingMaps.push(parent);
+    },
+    Value: (_, node) => {
       if (node.anchor) anchors.set(node.anchor, node);
     },
-    Alias: (_, node) => anchors.get(node.source),
+    Alias: (key, node, path) => {
+      const target = anchors.get(node.source);
+      const parent = path[path.length - 1];
+      if (!target) return;
+      shared.add(target);
+      // Set the node here, because `visit` would continue with a returned one, and that could contain itself.
+      if (isPair(parent)) {
+        if (key === "key") parent.key = target;
+        else parent.value = target;
+      } else if ((isMap(parent) || isSeq(parent)) && typeof key === "number") {
+        parent.items[key] = target as never;
+      }
+    },
   });
+  for (const map of mergingMaps) {
+    const merged = map.items.find(({ key }) => isScalar(key) && key.value === "<<")?.value;
+    for (const source of isSeq(merged) ? merged.items : [merged]) {
+      if (!isMap(source) || source === map) continue;
+      for (const pair of [...source.items]) {
+        if (!map.has(pair.key)) map.items.push(pair);
+      }
+    }
+  }
+  return [...shared];
+}
+
+/** Returns the parts of a YAML text that are also used in other places, through aliases. */
+export function getAliasedSpans(text: string): { start: number; end: number }[] {
+  if (!hasAlias.test(text)) return [];
+  return resolveAliases(parseDocument(text)).flatMap(({ range }) =>
+    range ? [{ start: range[0], end: range[1] }] : [],
+  );
 }
 
 function getStringField(mapNode: unknown, field: string): string | undefined {
@@ -380,7 +419,7 @@ function collectFileRef(mapNode: unknown, field: string, text: string, refs: Yam
 
 export function getYamlStoreInfo(text: string): YamlStoreInfo {
   const yamlDoc = parseDocument(text, { keepSourceTokens: true });
-  resolveScalarAliases(yamlDoc);
+  if (hasAlias.test(text)) resolveAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { fileRefs: [], relationRefs: [], conditionRefs: [], contextParamRefs: [] };
 
   const modelSlice = extractModelSlice(yamlDoc, text);
@@ -519,7 +558,7 @@ export function getStoreReferenceInfo(text: string, storeInfo: YamlStoreInfo): S
   };
   const tupleFiles = new Set<string>();
   const yamlDoc = parseDocument(text);
-  resolveScalarAliases(yamlDoc);
+  if (hasAlias.test(text)) resolveAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { ...refs, tupleFiles: [] };
 
   const addTupleFile = (path: string | undefined) => {
@@ -679,9 +718,6 @@ type TupleChunk = { source: string; offset: number };
 
 const tuplesPerChunk = 50;
 
-// Aliases (`*name`) can refer to any earlier part of a file, so a file that has them is not split.
-const hasAlias = /(?:^|[\s,[{])\*[^\s*]/m;
-
 // Split a tuple file into small lists of tuples, because the YAML parser is slow and cannot be interrupted. `offset` is
 // the position of `source` in the file. Chunks are found one at a time, so that the caller can pause between them. A
 // file with an unexpected layout is returned whole.
@@ -763,7 +799,7 @@ export async function getTupleFileRefs(
     await pause();
     const chunkRefs = createStoreSymbolRefs();
     const tupleDoc = parseDocument(source);
-    if (hasAlias.test(source)) resolveScalarAliases(tupleDoc);
+    if (hasAlias.test(source)) resolveAliases(tupleDoc);
     const tuples = tupleDoc.contents;
     collectTupleRefs(tuples, source, chunkRefs.relationRefs, chunkRefs.conditionRefs, chunkRefs.contextParamRefs);
     collectTupleEntityRefs(tuples, source, chunkRefs);

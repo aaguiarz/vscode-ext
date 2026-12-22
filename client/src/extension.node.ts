@@ -4,7 +4,13 @@ import { workspace, ExtensionContext, commands, Uri } from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions, TransportKind } from "vscode-languageclient/node";
 
 import { URI, Utils } from "vscode-uri";
-import { findStoreFiles, getCurrentFileContents, transformDSLCommand, watchedFilesGlob } from "./extension.common";
+import {
+  findStoreFiles,
+  getCurrentFileContents,
+  getOpenVersions,
+  transformDSLCommand,
+  watchedFilesGlob,
+} from "./extension.common";
 
 let client: LanguageClient;
 
@@ -50,6 +56,8 @@ export function activate(context: ExtensionContext) {
   client.onRequest("findStoreFiles", findStoreFiles);
 
   client.onRequest("getCurrentFileContents", getCurrentFileContents);
+
+  client.onRequest("getOpenVersions", getOpenVersions);
 
   context.subscriptions.push(transformCommand);
 }
