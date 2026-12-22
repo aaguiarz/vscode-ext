@@ -56,7 +56,7 @@ import {
   mergeModelIndexes,
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
-import { CancellationError, findReferences } from "./references";
+import { CancellationError, evictTupleFileRefs, findReferences } from "./references";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -156,6 +156,7 @@ export function startServer(connection: _Connection) {
     if (!changes.some(({ uri }) => clientRequests.isRelevantFile(uri))) return;
     clearCompletionCaches();
     externalFileCache.clear();
+    for (const { uri } of changes) evictTupleFileRefs(uri);
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });

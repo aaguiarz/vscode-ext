@@ -152,6 +152,39 @@ suite("Find All References", () => {
     ]);
   });
 
+  test("Links the context of a query only to conditions that it can evaluate", async () => {
+    assert.deepStrictEqual(await references("contexts.fga.yaml", 13, "expires"), [
+      "contexts.fga.yaml:13:25 expires",
+      "contexts.fga.yaml:14:5 expires",
+      "contexts.fga.yaml:25:11 expires",
+      "contexts.fga.yaml:37:11 expires",
+    ]);
+    assert.deepStrictEqual(await references("contexts.fga.yaml", 31, "expires"), [
+      "contexts.fga.yaml:16:21 expires",
+      "contexts.fga.yaml:17:5 expires",
+      "contexts.fga.yaml:31:11 expires",
+      "contexts.fga.yaml:37:11 expires",
+    ]);
+  });
+
+  test("Reads tuple files with a byte order mark or escapes", async () => {
+    const inTupleFiles = (results: string[]) => results.filter((result) => !result.startsWith("formats"));
+    assert.deepStrictEqual(inTupleFiles(await references("formats.fga.yaml", 7, "member")), [
+      "bom.yaml:1:17 member",
+      "bom.yaml:2:13 member",
+      "bom.yaml:5:13 member",
+      "escaped.jsonl:1:25 member",
+      "escaped.jsonl:1:45 member",
+    ]);
+    assert.deepStrictEqual(inTupleFiles(await references("formats.fga.yaml", 5, "group")), [
+      "bom.yaml:1:9 group",
+      "bom.yaml:3:11 group",
+      "bom.yaml:6:11 group",
+      "escaped.jsonl:1:10 group",
+      "escaped.jsonl:1:63 group",
+    ]);
+  });
+
   test("Uses unsaved changes of tuple files", async () => {
     await activate(fixture("tuples.json"));
     const original = doc.getText();

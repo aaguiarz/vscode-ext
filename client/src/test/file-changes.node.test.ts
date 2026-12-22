@@ -26,6 +26,7 @@ suite("Language server requests", () => {
   let refreshes: number;
   let nextId: number;
   let onRead: (uri: string) => void;
+  let beforeUnsavedFiles: () => void;
   let pending: Map<number | string, (message: Message) => void>;
 
   const send = (message: Message) => server.send({ jsonrpc: "2.0", ...message });
@@ -59,6 +60,7 @@ suite("Language server requests", () => {
     refreshes = 0;
     nextId = 1;
     onRead = () => undefined;
+    beforeUnsavedFiles = () => undefined;
     pending = new Map();
 
     server = fork(path.resolve(__dirname, "../../../server/out/server.node.js"), ["--node-ipc"], {
@@ -74,6 +76,7 @@ suite("Language server requests", () => {
         return;
       }
       if (method === "workspace/diagnostic/refresh") refreshes++;
+      if (method === "getUnsavedFiles") beforeUnsavedFiles();
       if (method === "getFileContents") {
         const uri = [params].flat()[0] as string;
         const name = decodeURIComponent(uri).toLowerCase();
@@ -120,6 +123,28 @@ suite("Language server requests", () => {
     send({ method: "$/cancelRequest", params: { id } });
     assert.strictEqual((await response).error?.code, requestCancelled);
   }).timeout(30000);
+
+  test("Stops a search that is cancelled before it starts", async () => {
+    const answered = new Promise<void>((resolve) => {
+      beforeUnsavedFiles = () => {
+        send({ method: "$/cancelRequest", params: { id: search.id } });
+        resolve();
+      };
+    });
+    const uri = `${root}/inline.fga.yaml`;
+    const text = `model: |\n${model.replace(/^/gm, "  ")}`;
+    send({
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri, languageId: "yaml-store-openfga", version: 1, text } },
+    });
+    const search = request("textDocument/references", {
+      textDocument: { uri },
+      position: { line: 6, character: 14 },
+      context: { includeDeclaration: true },
+    });
+    await answered;
+    assert.strictEqual((await search.response).error?.code, requestCancelled);
+  });
 
   test("Ignores changes to files that it does not use", async () => {
     files[`${root}/tuples.json`] = "[]";

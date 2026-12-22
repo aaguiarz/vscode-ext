@@ -14,7 +14,9 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     requestedFiles.add(uri.toString().toLowerCase());
     let contents = documents.get(uri.toString())?.getText() as string;
     if (!contents) {
-      contents = await connection.sendRequest("getFileContents", uri.toString());
+      const text: string = await connection.sendRequest("getFileContents", uri.toString());
+      // Editors leave out the byte order mark, so it must not count for positions.
+      contents = text.replace(/^\uFEFF/, "");
     }
     return { contents, uri };
   };

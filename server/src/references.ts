@@ -18,7 +18,7 @@ import {
   toRange,
   typeBlocks,
 } from "./definition";
-import { StoreSymbolRefs, getStoreReferenceInfo, getTupleFileRefs } from "./yaml-utils";
+import { StoreSymbolRefs, YamlContextParamRef, getStoreReferenceInfo, getTupleFileRefs } from "./yaml-utils";
 
 type ModelSource = { document: TextDocument; slice: TextSlice };
 
@@ -32,6 +32,8 @@ type ModelOccurrences = {
   occurrences: Occurrence[];
   /** Conditions that declare each parameter name. */
   paramConditions: Map<string, string[]>;
+  /** Symbols that the definition of each relation refers to. */
+  dependencies: Map<string, string[]>;
 };
 
 // Names cannot contain whitespace, so it is safe as a separator.
@@ -91,6 +93,7 @@ function getModelOccurrences(sources: ModelSource[]): ModelOccurrences {
   const occurrences: Occurrence[] = [];
   const paramConditions = new Map<string, string[]>();
   const directTypes = new Map<string, string[]>();
+  const dependencies = new Map<string, string[]>();
   const parsedSources = sources.map(({ document, slice }) => {
     const source = stripComments(document.getText().slice(slice.start, slice.end));
     const blocks = typeBlocks(source).map((block) => parseBlock(source, block));
@@ -112,6 +115,7 @@ function getModelOccurrences(sources: ModelSource[]): ModelOccurrences {
       for (const relation of relations) {
         const symbol = relationSymbol(declaration.name, relation.declaration.name);
         add(relation.declaration.selection, [symbol], true);
+        dependencies.set(symbol, []);
         directTypes.set(symbol, [...(directTypes.get(symbol) ?? []), ...relation.directTypes]);
       }
     }
@@ -133,31 +137,54 @@ function getModelOccurrences(sources: ModelSource[]): ModelOccurrences {
 
   // Resolved last, because `relation from tupleset` needs the types that `tupleset` allows, even from other modules.
   for (const { blocks, add } of parsedSources) {
-    for (const reference of blocks.flatMap(({ references }) => references)) {
+    const blockReferences = blocks.flatMap(({ types, references }) =>
+      references.map((reference) => ({ ...reference, blockType: types[0]?.declaration.name })),
+    );
+    for (const reference of blockReferences) {
       const { name } = reference.identifier;
+      const addDependent = (symbols: string[]) => {
+        add(reference.identifier, symbols);
+        if (reference.fromRelation) {
+          dependencies.get(relationSymbol(reference.blockType, reference.fromRelation))?.push(...symbols);
+        }
+      };
       if (reference.kind === "type") {
         add(reference.identifier, [typeSymbol(name)]);
       } else if (reference.kind === "condition") {
-        add(reference.identifier, [conditionSymbol(name)]);
+        addDependent([conditionSymbol(name)]);
       } else {
         const ownerTypes = reference.tupleset
           ? (directTypes.get(relationSymbol(reference.type, reference.tupleset)) ?? [])
           : [reference.type];
-        add(
-          reference.identifier,
-          ownerTypes.map((type) => relationSymbol(type, name)),
-        );
+        addDependent(ownerTypes.map((type) => relationSymbol(type, name)));
       }
     }
   }
-  return { occurrences, paramConditions };
+  return { occurrences, paramConditions, dependencies };
 }
 
-function getStoreOccurrences(
-  document: TextDocument,
-  refs: StoreSymbolRefs,
-  { paramConditions }: ModelOccurrences,
-): Occurrence[] {
+// Finds the conditions declaring a context parameter that the query can evaluate, directly or through other relations.
+function getContextParamConditions(
+  { param, condition, queries }: YamlContextParamRef,
+  { paramConditions, dependencies }: ModelOccurrences,
+): string[] {
+  if (condition) return [condition];
+  const conditions = paramConditions.get(param) ?? [];
+  const reachable = new Set(
+    (queries ?? [])
+      .map(({ type, relation }) => relationSymbol(type, relation))
+      .filter((symbol) => dependencies.has(symbol)),
+  );
+  // The relation is unknown, for example because the test is incomplete.
+  if (!reachable.size) return conditions;
+  // Symbols added during the iteration are visited too.
+  for (const symbol of reachable) {
+    for (const dependency of dependencies.get(symbol) ?? []) reachable.add(dependency);
+  }
+  return conditions.filter((name) => reachable.has(conditionSymbol(name)));
+}
+
+function getStoreOccurrences(document: TextDocument, refs: StoreSymbolRefs, model: ModelOccurrences): Occurrence[] {
   const toOccurrence = ({ start, end }: Span, symbols: string[]) => ({
     document,
     start,
@@ -169,13 +196,11 @@ function getStoreOccurrences(
     ...refs.typeRefs.map((ref) => toOccurrence(ref, [typeSymbol(ref.type)])),
     ...refs.relationRefs.map((ref) => toOccurrence(ref, [relationSymbol(ref.ownerType, ref.relation)])),
     ...refs.conditionRefs.map((ref) => toOccurrence(ref, [conditionSymbol(ref.condition)])),
-    // The context of a query is shared by every condition that it evaluates.
+    // The context of a query is shared by every condition that it can evaluate.
     ...refs.contextParamRefs.map((ref) =>
       toOccurrence(
         ref,
-        (ref.condition ? [ref.condition] : (paramConditions.get(ref.param) ?? [])).map((condition) =>
-          paramSymbol(condition, ref.param),
-        ),
+        getContextParamConditions(ref, model).map((condition) => paramSymbol(condition, ref.param)),
       ),
     ),
   ];
@@ -183,17 +208,39 @@ function getStoreOccurrences(
 
 type LoadTupleFileRefs = (file: { uri: URI; document: TextDocument }) => Promise<StoreSymbolRefs>;
 
-// Refs of the tuple files read so far, by URI. They are reused for as long as the text stays the same.
+// Refs of the last used tuple files, by URI. They are reused for as long as the text stays the same.
 const tupleFileRefsCache = new Map<string, { text: string; refs: StoreSymbolRefs }>();
+const maxCachedCharacters = 20_000_000;
+
+function cacheTupleFileRefs(key: string, entry: { text: string; refs: StoreSymbolRefs }): void {
+  // A map keeps the insertion order, so the first entries are the ones that were not used for the longest time.
+  tupleFileRefsCache.delete(key);
+  tupleFileRefsCache.set(key, entry);
+  let size = 0;
+  for (const { text } of tupleFileRefsCache.values()) size += text.length;
+  for (const [oldKey, { text }] of tupleFileRefsCache) {
+    if (size <= maxCachedCharacters || oldKey === key) break;
+    tupleFileRefsCache.delete(oldKey);
+    size -= text.length;
+  }
+}
+
+/** Forgets the refs of a tuple file that was changed or deleted. */
+export function evictTupleFileRefs(uri: string): void {
+  tupleFileRefsCache.delete(normalizeUri(uri));
+}
 
 // Stores can share a tuple file, so the returned loader parses each one only once per request.
 function createTupleFileRefsLoader(pause: () => Promise<void>): LoadTupleFileRefs {
   const loading = new Map<string, Promise<StoreSymbolRefs>>();
   const load = async (key: string, path: string, text: string) => {
     const cached = tupleFileRefsCache.get(key);
-    if (cached?.text === text) return cached.refs;
+    if (cached?.text === text) {
+      cacheTupleFileRefs(key, cached);
+      return cached.refs;
+    }
     const refs = await getTupleFileRefs(path, text, pause);
-    tupleFileRefsCache.set(key, { text, refs });
+    cacheTupleFileRefs(key, { text, refs });
     return refs;
   };
   return ({ uri, document }) => {
@@ -266,6 +313,7 @@ export async function findReferences(
 ): Promise<Location[]> {
   const pause = createPause(token);
   const loadTupleFileRefs = createTupleFileRefsLoader(pause);
+  await pause();
   // Stores usually share a model, so parse each one only once per request.
   const models = new Map<string, ModelOccurrences>();
   const getModel = (sources: ModelSource[]): ModelOccurrences => {
@@ -285,7 +333,7 @@ export async function findReferences(
   const documentUri = normalizeUri(document.uri);
   const selected = new Set(
     occurrences
-      .filter((item) => normalizeUri(item.document.uri) === documentUri && spanContains(item, offset, true))
+      .filter((item) => spanContains(item, offset, true) && normalizeUri(item.document.uri) === documentUri)
       .flatMap(({ symbols }) => symbols),
   );
   let found = occurrences.filter(({ symbols }) => symbols.some((symbol) => selected.has(symbol)));

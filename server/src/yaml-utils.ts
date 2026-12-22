@@ -12,7 +12,7 @@ import {
   isSeq,
   parseDocument,
 } from "yaml";
-import type { CST } from "yaml";
+import type { YAMLMap, CST } from "yaml";
 import { ErrorObject, ValidateFunction } from "ajv";
 import { transformer, validator } from "@openfga/syntax-transformer";
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -200,6 +200,8 @@ export type YamlConditionRef = {
 };
 
 export type YamlContextParamRef = {
+  /** Relations that are queried with this context, when it does not belong to the condition of a tuple. */
+  queries?: { type: string; relation: string }[];
   param: string;
   condition?: string;
   start: number;
@@ -300,6 +302,23 @@ function collectTupleRefs(
   }
 }
 
+// Collect the context of a test query, together with the relations that it asserts for `types`.
+function collectQueryContextRefs(
+  query: YAMLMap,
+  types: (string | undefined)[],
+  text: string,
+  refs: YamlContextParamRef[],
+): void {
+  const relationRefs: YamlRelationRef[] = [];
+  for (const type of new Set(types)) {
+    collectAssertionRelationRefs(query.get("assertions", true), type, text, relationRefs);
+  }
+  const queries = relationRefs.map(({ ownerType, relation }) => ({ type: ownerType, relation }));
+  const params: YamlContextParamRef[] = [];
+  collectContextParamRefs(query.get("context", true), undefined, text, params);
+  for (const param of params) refs.push({ ...param, queries });
+}
+
 function collectAssertionRelationRefs(
   assertionsNode: unknown,
   ownerType: string | undefined,
@@ -368,7 +387,9 @@ export function getYamlStoreInfo(text: string): YamlStoreInfo {
           if (!isMap(checkItem)) continue;
           const ownerType = extractObjectType(getStringField(checkItem, "object"));
           collectAssertionRelationRefs(checkItem.get("assertions", true), ownerType, text, relationRefs);
-          collectContextParamRefs(checkItem.get("context", true), undefined, text, contextParamRefs);
+          const objects = getItems(checkItem.get("objects", true));
+          const types = objects.map((node) => extractObjectType(getScalarSpan(node, text)?.value));
+          collectQueryContextRefs(checkItem, [ownerType, ...types], text, contextParamRefs);
         }
       }
 
@@ -378,7 +399,7 @@ export function getYamlStoreInfo(text: string): YamlStoreInfo {
           if (!isMap(listObjItem)) continue;
           const ownerType = getStringField(listObjItem, "type");
           collectAssertionRelationRefs(listObjItem.get("assertions", true), ownerType, text, relationRefs);
-          collectContextParamRefs(listObjItem.get("context", true), undefined, text, contextParamRefs);
+          collectQueryContextRefs(listObjItem, [ownerType], text, contextParamRefs);
         }
       }
 
@@ -388,7 +409,7 @@ export function getYamlStoreInfo(text: string): YamlStoreInfo {
           if (!isMap(listUserItem)) continue;
           const ownerType = extractObjectType(getStringField(listUserItem, "object"));
           collectAssertionRelationRefs(listUserItem.get("assertions", true), ownerType, text, relationRefs);
-          collectContextParamRefs(listUserItem.get("context", true), undefined, text, contextParamRefs);
+          collectQueryContextRefs(listUserItem, [ownerType], text, contextParamRefs);
         }
       }
     }
@@ -425,9 +446,23 @@ function getItems(node: unknown): unknown[] {
 function collectEntityNodes(nodes: unknown[], text: string, refs: StoreSymbolRefs): void {
   for (const node of nodes) {
     const span = getScalarSpan(node, text);
-    // Skip scalars whose source text differs from their value, such as ones with escapes.
-    if (!span || text.slice(span.start, span.end) !== span.value) continue;
-    collectEntityRefs(span.value, (index) => span.start + index, refs);
+    if (!span) continue;
+    const source = text.slice(span.start, span.end);
+    if (source === span.value) {
+      collectEntityRefs(span.value, (index) => span.start + index, refs);
+      continue;
+    }
+    // The source has escapes, which are usually in the ID. The type and the relation around it can still be located.
+    const quoteLength = /^["']/.test(source) ? 1 : 0;
+    const start = span.start + quoteLength;
+    const end = span.end - quoteLength;
+    const content = text.slice(start, end);
+    const prefix = /^[^:]+:/.exec(span.value)?.[0];
+    if (!prefix || !content.startsWith(prefix)) continue;
+    const relation = /^[^#]*(#.+)$/s.exec(span.value.slice(prefix.length))?.[1] ?? "";
+    // Without its relation, the entity still refers to the type.
+    const value = content.endsWith(relation) ? prefix + relation : prefix;
+    collectEntityRefs(value, (index) => (index < prefix.length ? start + index : end - (value.length - index)), refs);
   }
 }
 
@@ -613,52 +648,63 @@ type TupleChunk = { source: string; offset: number };
 const tuplesPerChunk = 50;
 
 // Split a tuple file into small lists of tuples, because the YAML parser is slow and cannot be interrupted. `offset` is
-// the position of `source` in the file. A file with an unexpected layout is returned whole.
+// the position of `source` in the file. Chunks are found one at a time, so that the caller can pause between them. A
+// file with an unexpected layout is returned whole.
 function* getTupleChunks(path: string, text: string): Generator<TupleChunk> {
   if (/\.jsonl$/i.test(path)) {
     // Each line is a tuple, while the other formats hold a list of them.
     for (const line of text.matchAll(/[^\r\n]+/g)) yield { source: `[${line[0]}]`, offset: line.index - 1 };
-    return;
-  }
-
-  const starts: number[] = [];
-  let end = text.length;
-  const isJson = /\.json$/i.test(path);
-  if (isJson && /^\s*\[/.test(text)) {
-    let depth = 0;
-    let isClosed = false;
-    for (const { 0: token, index } of text.matchAll(/"[^"\\]*(?:\\[^][^"\\]*)*"|[[\]{},]/g)) {
-      if (token === "[" || token === "{") {
-        if (++depth === 1) starts.push(index + 1);
-      } else if (token === "]" || token === "}") {
-        if (--depth === 0) {
-          end = index;
-          isClosed = true;
-          break;
-        }
-      } else if (token === "," && depth === 1) {
-        starts.push(index + 1);
-      }
-    }
-    if (!isClosed) starts.length = 0;
-  } else if (!isJson && /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)) {
-    // Nothing inside an item can start at the first column, so each dash there starts a tuple.
-    for (const { index } of text.matchAll(/^-(?=\s)/gm)) starts.push(index);
-    if (/^(?:---|\.\.\.)(?=\s|$)/m.test(text.slice(starts[0]))) starts.length = 0;
-  }
-
-  if (!starts.length) {
+  } else if (/\.json$/i.test(path) && /^\s*\[/.test(text)) {
+    yield* getJsonTupleChunks(text);
+  } else if (!/\.json$/i.test(path) && /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)) {
+    yield* getYamlTupleChunks(text);
+  } else {
     yield { source: text, offset: 0 };
-    return;
   }
-  for (let i = 0; i < starts.length; i += tuplesPerChunk) {
-    const next = starts[i + tuplesPerChunk];
-    if (isJson) {
-      yield { source: `[${text.slice(starts[i], next === undefined ? end : next - 1)}]`, offset: starts[i] - 1 };
-    } else {
-      yield { source: text.slice(starts[i], next ?? end), offset: starts[i] };
+}
+
+function* getJsonTupleChunks(text: string): Generator<TupleChunk> {
+  let start = text.indexOf("[") + 1;
+  let depth = 0;
+  let count = 0;
+  const chunk = (end?: number) => ({ source: `[${text.slice(start, end)}]`, offset: start - 1 });
+
+  for (const { 0: token, index } of text.matchAll(/"[^"\\]*(?:\\[^][^"\\]*)*"|[[\]{},]/g)) {
+    if (token === "[" || token === "{") {
+      depth++;
+    } else if (token === "]" || token === "}") {
+      if (--depth > 0) continue;
+      yield chunk(index);
+      return;
+    } else if (token === "," && depth === 1 && ++count === tuplesPerChunk) {
+      yield chunk(index);
+      start = index + 1;
+      count = 0;
     }
   }
+  // The list is not closed, for example because it is being edited.
+  yield chunk();
+}
+
+function* getYamlTupleChunks(text: string): Generator<TupleChunk> {
+  let start: number | undefined;
+  let end = text.length;
+  let count = 0;
+  // Nothing inside an item can start at the first column, so each dash there starts a tuple.
+  for (const { 0: token, index } of text.matchAll(/(?<=^\uFEFF?)(?:-(?=\s)|(?:---|\.\.\.)(?=\s|$))/gm)) {
+    if (token !== "-") {
+      if (start === undefined) continue;
+      // Only the first document of the file holds tuples.
+      end = index;
+      break;
+    }
+    start ??= index;
+    if (count++ < tuplesPerChunk) continue;
+    yield { source: text.slice(start, index), offset: start };
+    start = index;
+    count = 1;
+  }
+  if (start !== undefined) yield { source: text.slice(start, end), offset: start };
 }
 
 /**

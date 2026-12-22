@@ -1,0 +1,10 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type group
+    relations
+      define member: [user, group#member]
+tuple_files:
+  - ./bom.yaml
+  - ./escaped.jsonl

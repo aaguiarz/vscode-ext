@@ -35,10 +35,12 @@ export type Declaration = {
 type Relation = { declaration: Declaration; directTypes: string[] };
 export type TypeDefinition = { declaration: Declaration; relations: Relation[] };
 export type ConditionDefinition = { declaration: Declaration; parameters: Declaration[] };
-export type Reference =
+/** `fromRelation` is the relation whose definition holds the reference. */
+export type Reference = { fromRelation?: string } & (
   | { kind: "type"; identifier: Identifier; fromExtension?: boolean }
   | { kind: "relation"; identifier: Identifier; type: string; tupleset?: string }
-  | { kind: "condition"; identifier: Identifier };
+  | { kind: "condition"; identifier: Identifier }
+);
 
 function identifier(context: antlr.ParserRuleContext | undefined | null, offsetDelta: number): Identifier | undefined {
   if (!context) return;
@@ -240,6 +242,8 @@ export function parseBlock(source: string, block: TypeBlock): { types: TypeDefin
   const references: Reference[] = [];
   let currentType: TypeDefinition | undefined;
   let currentRelation: Relation | undefined;
+  const addReference = (reference: Reference) =>
+    references.push({ ...reference, fromRelation: currentRelation?.declaration.name });
   const listener = new OpenFGAParserListener();
 
   listener.enterTypeDef = (context) => {
@@ -295,16 +299,16 @@ export function parseBlock(source: string, block: TypeBlock): { types: TypeDefin
   listener.enterRelationDefTypeRestriction = (context) => {
     const condition = identifier(context.conditionName(), offsetDelta);
     if (condition) {
-      references.push({ kind: "condition", identifier: condition });
+      addReference({ kind: "condition", identifier: condition });
     }
   };
   listener.enterRelationDefTypeRestrictionBase = (context) => {
     const type = identifier(context._relationDefTypeRestrictionType, offsetDelta);
     const relation = identifier(context._relationDefTypeRestrictionRelation, offsetDelta);
     if (!type) return;
-    references.push({ kind: "type", identifier: type });
+    addReference({ kind: "type", identifier: type });
     if (relation) {
-      references.push({ kind: "relation", identifier: relation, type: type.name });
+      addReference({ kind: "relation", identifier: relation, type: type.name });
     } else if (!context._relationDefTypeRestrictionWildcard && !context.COLON() && !context.HASH()) {
       currentRelation?.directTypes.push(type.name);
     }
@@ -315,7 +319,7 @@ export function parseBlock(source: string, block: TypeBlock): { types: TypeDefin
     const tupleset = identifier(context._rewriteTuplesetName, offsetDelta);
     const hasFrom = Boolean(context.FROM());
     if (relation && (!hasFrom || tupleset)) {
-      references.push({
+      addReference({
         kind: "relation",
         identifier: relation,
         type: currentType.declaration.name,
@@ -323,7 +327,7 @@ export function parseBlock(source: string, block: TypeBlock): { types: TypeDefin
       });
     }
     if (tupleset) {
-      references.push({ kind: "relation", identifier: tupleset, type: currentType.declaration.name });
+      addReference({ kind: "relation", identifier: tupleset, type: currentType.declaration.name });
     }
   };
   new antlr.ParseTreeWalker().walk(listener, parser.typeDef());
