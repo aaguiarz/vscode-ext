@@ -8,3 +8,11 @@ model: |
 tuple_files:
   - ./bom.yaml
   - ./escaped.jsonl
+  - ./blocks.yaml
+tuples:
+  - user: user:anne
+    relation: member
+    object: &group group:e
+  - user: user:beth
+    relation: member
+    object: *group

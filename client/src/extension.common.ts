@@ -1,5 +1,5 @@
 import { transformer } from "@openfga/syntax-transformer";
-import { window, workspace } from "vscode";
+import { Uri, window, workspace } from "vscode";
 import { URI } from "vscode-uri";
 
 export interface ReadFileFunction {
@@ -10,14 +10,19 @@ export interface ReadFileFunction {
 export const findStoreFiles = async (): Promise<string[]> =>
   (await workspace.findFiles("**/*.{fga,openfga}.yaml", "**/node_modules/**")).map((uri) => uri.toString());
 
-// Returns the text of files with unsaved changes. The server is only notified about edits of OpenFGA files, but models
-// also refer to tuples in JSON, YAML, and CSV files.
-export const getUnsavedFiles = (): Record<string, string> =>
-  Object.fromEntries(
-    workspace.textDocuments
-      .filter(({ isDirty, uri }) => isDirty && /\.(?:json|jsonl|csv|ya?ml)$/i.test(uri.path))
-      .map((document) => [document.uri.toString(), document.getText()]),
-  );
+// Returns the text of an open file, which can have unsaved changes, or else the saved text. The server is only notified
+// about edits of OpenFGA files, but models also refer to tuples in JSON, YAML, and CSV files.
+export const getCurrentFileContents = async (uri: string): Promise<string> => {
+  const fileUri = Uri.parse(uri);
+  const document = workspace.textDocuments.find((doc) => doc.uri.toString() === fileUri.toString());
+  return document?.getText() ?? new TextDecoder("utf8").decode(await workspace.fs.readFile(fileUri));
+};
+
+// Extensions of tuple files are accepted in any case, but globs can be case-sensitive.
+const tupleFileGlobs = ["yaml", "yml", "json", "jsonl", "csv"].map(
+  (extension) => `*.${extension.replace(/./g, (char) => `[${char}${char.toUpperCase()}]`)}`,
+);
+export const watchedFilesGlob = `**/{${["fga.mod", "*.fga", "*.openfga", ...tupleFileGlobs].join(",")}}`;
 
 export const transformDSLCommand = async (readFile: ReadFileFunction) => {
   const activeEditor = window.activeTextEditor;

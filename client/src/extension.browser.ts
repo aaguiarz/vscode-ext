@@ -4,7 +4,7 @@ import { LanguageClientOptions } from "vscode-languageclient";
 import { LanguageClient } from "vscode-languageclient/browser";
 
 import { URI, Utils } from "vscode-uri";
-import { findStoreFiles, getUnsavedFiles, transformDSLCommand } from "./extension.common";
+import { findStoreFiles, getCurrentFileContents, transformDSLCommand, watchedFilesGlob } from "./extension.common";
 
 let client: LanguageClient;
 
@@ -20,7 +20,7 @@ export function activate(context: ExtensionContext) {
   const clientOptions: LanguageClientOptions = {
     documentSelector,
     synchronize: {
-      fileEvents: workspace.createFileSystemWatcher("**/{fga.mod,*.fga,*.openfga,*.yaml,*.yml,*.json,*.jsonl,*.csv}"),
+      fileEvents: workspace.createFileSystemWatcher(watchedFilesGlob),
     },
     initializationOptions: {},
   };
@@ -49,7 +49,7 @@ export function activate(context: ExtensionContext) {
 
   client.onRequest("findStoreFiles", findStoreFiles);
 
-  client.onRequest("getUnsavedFiles", getUnsavedFiles);
+  client.onRequest("getCurrentFileContents", getCurrentFileContents);
 
   context.subscriptions.push(transformCommand);
 }

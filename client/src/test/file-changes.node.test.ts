@@ -17,6 +17,7 @@ suite("Language server requests", () => {
   const model = "model\n  schema 1.1\ntype user\ntype folder\n  relations\n    define viewer: [user]\n";
   const store = "model_file: ./model.fga\ntuple_file: ./tuples.json\n";
   const requestCancelled = -32800;
+  const methodNotFound = -32601;
   const tupleCount = 20000;
 
   let server: ChildProcess;
@@ -26,7 +27,9 @@ suite("Language server requests", () => {
   let refreshes: number;
   let nextId: number;
   let onRead: (uri: string) => void;
-  let beforeUnsavedFiles: () => void;
+  let storeFiles: string[];
+  let supportsCurrentContents: boolean;
+  let beforeStoreFiles: () => void;
   let pending: Map<number | string, (message: Message) => void>;
 
   const send = (message: Message) => server.send({ jsonrpc: "2.0", ...message });
@@ -60,7 +63,9 @@ suite("Language server requests", () => {
     refreshes = 0;
     nextId = 1;
     onRead = () => undefined;
-    beforeUnsavedFiles = () => undefined;
+    supportsCurrentContents = true;
+    storeFiles = [`${root}/store.fga.yaml`];
+    beforeStoreFiles = () => undefined;
     pending = new Map();
 
     server = fork(path.resolve(__dirname, "../../../server/out/server.node.js"), ["--node-ipc"], {
@@ -76,8 +81,12 @@ suite("Language server requests", () => {
         return;
       }
       if (method === "workspace/diagnostic/refresh") refreshes++;
-      if (method === "getUnsavedFiles") beforeUnsavedFiles();
-      if (method === "getFileContents") {
+      if (method === "findStoreFiles") beforeStoreFiles();
+      if (method === "getCurrentFileContents" && !supportsCurrentContents) {
+        send({ id, error: { code: methodNotFound, message: "Unhandled method" } as never });
+        return;
+      }
+      if (method === "getFileContents" || method === "getCurrentFileContents") {
         const uri = [params].flat()[0] as string;
         const name = decodeURIComponent(uri).toLowerCase();
         const found = Object.keys(files).find((file) => decodeURIComponent(file).toLowerCase() === name);
@@ -86,7 +95,7 @@ suite("Language server requests", () => {
         onRead(uri);
         return;
       }
-      const results: Record<string, unknown> = { findStoreFiles: [`${root}/store.fga.yaml`], getUnsavedFiles: {} };
+      const results: Record<string, unknown> = { findStoreFiles: storeFiles };
       send({ id, result: results[method] ?? null });
     });
     await request("initialize", {
@@ -124,26 +133,17 @@ suite("Language server requests", () => {
     assert.strictEqual((await response).error?.code, requestCancelled);
   }).timeout(30000);
 
-  test("Stops a search that is cancelled before it starts", async () => {
-    const answered = new Promise<void>((resolve) => {
-      beforeUnsavedFiles = () => {
-        send({ method: "$/cancelRequest", params: { id: search.id } });
-        resolve();
-      };
-    });
-    const uri = `${root}/inline.fga.yaml`;
-    const text = `model: |\n${model.replace(/^/gm, "  ")}`;
-    send({
-      method: "textDocument/didOpen",
-      params: { textDocument: { uri, languageId: "yaml-store-openfga", version: 1, text } },
-    });
-    const search = request("textDocument/references", {
-      textDocument: { uri },
-      position: { line: 6, character: 14 },
-      context: { includeDeclaration: true },
-    });
-    await answered;
+  test("Stops a search that is cancelled while it lists the stores", async () => {
+    storeFiles = [];
+    beforeStoreFiles = () => send({ method: "$/cancelRequest", params: { id: search.id } });
+    const search = findReferences();
     assert.strictEqual((await search.response).error?.code, requestCancelled);
+  });
+
+  test("Reads saved tuple files when the client cannot provide unsaved changes", async () => {
+    files[`${root}/tuples.json`] = '[{ "user": "user:anne", "relation": "viewer", "object": "folder:1" }]';
+    supportsCurrentContents = false;
+    assert.strictEqual(((await findReferences().response).result as unknown[]).length, 2);
   });
 
   test("Ignores changes to files that it does not use", async () => {
@@ -154,15 +154,17 @@ suite("Language server requests", () => {
       return refreshes;
     };
     await findReferences().response;
-    const readCount = reads.length;
+    // The current text of tuple files is always requested
+    const cachedReads = () => reads.filter((uri) => !uri.endsWith("/tuples.json")).length;
+    const readCount = cachedReads();
 
     assert.strictEqual(await change("package.json"), 0);
     await findReferences().response;
-    assert.strictEqual(reads.length, readCount, "cached files should not be read again");
+    assert.strictEqual(cachedReads(), readCount, "cached files should not be read again");
 
     assert.strictEqual(await change("tuples.json"), 1);
     assert.strictEqual(await change("other.fga"), 2);
     await findReferences().response;
-    assert.ok(reads.length > readCount, "changed files should be read again");
+    assert.ok(cachedReads() > readCount, "changed files should be read again");
   }).timeout(30000);
 });

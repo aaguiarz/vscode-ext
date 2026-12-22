@@ -69,7 +69,7 @@ function declarationRange(
 
 // Replace OpenFGA `#` comments with equal-length spaces to preserve offsets while leaving CEL comments and string literals intact.
 const commentOrStringPattern =
-  /\/\/[^\r\n]*|\b[bB]?[rR]"""[\s\S]*?"""|\b[bB]?[rR]'''[\s\S]*?'''|\b[bB]?[rR]"[^"\r\n]*"|\b[bB]?[rR]'[^'\r\n]*'|"""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|((?:^|[ \t])#[^\r\n]*)/gm;
+  /\/\/[^\r\n]*|\b[bB]?[rR]"""[\s\S]*?"""|\b[bB]?[rR]'''[\s\S]*?'''|\b[bB]?[rR]"[^"\r\n]*"|\b[bB]?[rR]'[^'\r\n]*'|(?:\b[bB])?"""(?:\\[\s\S]|[^\\])*?"""|(?:\b[bB])?'''(?:\\[\s\S]|[^\\])*?'''|(?:\b[bB])?"(?:\\[^\r\n]|[^"\\\r\n])*"|(?:\b[bB])?'(?:\\[^\r\n]|[^'\\\r\n])*'|((?:^|[ \t])#[^\r\n]*)/gm;
 
 export function stripComments(source: string): string {
   return source.replace(commentOrStringPattern, (match, comment: string | undefined) =>

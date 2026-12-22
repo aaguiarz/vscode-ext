@@ -11,6 +11,7 @@ import {
   isScalar,
   isSeq,
   parseDocument,
+  visit,
 } from "yaml";
 import type { YAMLMap, CST } from "yaml";
 import { ErrorObject, ValidateFunction } from "ajv";
@@ -243,9 +244,27 @@ function getScalarSpan(node: unknown, text: string): { value: string; start: num
   ) {
     start += 1;
     end -= 1;
+  } else if (node.type === Scalar.BLOCK_LITERAL || node.type === Scalar.BLOCK_FOLDED) {
+    // The range starts at the header (`|-`), and the value on the next line.
+    const valueStart = text.indexOf(node.value, text.indexOf("\n", start) + 1);
+    if (valueStart > start && valueStart + node.value.length <= end) {
+      start = valueStart;
+      end = valueStart + node.value.length;
+    }
   }
   if (start < 0 || start >= end || end > text.length) return undefined;
   return { value: node.value, start, end };
+}
+
+// Replace aliases of scalars (`*name`) with the anchored scalar. It keeps its own position, so the text at the anchor
+// gets the meaning of every place that uses it. `anchors` can hold scalars from earlier parts of the file.
+function resolveScalarAliases(doc: Document, anchors = new Map<string, Scalar>()): void {
+  visit(doc, {
+    Scalar: (_, node) => {
+      if (node.anchor) anchors.set(node.anchor, node);
+    },
+    Alias: (_, node) => anchors.get(node.source),
+  });
 }
 
 function getStringField(mapNode: unknown, field: string): string | undefined {
@@ -360,6 +379,7 @@ function collectFileRef(mapNode: unknown, field: string, text: string, refs: Yam
 
 export function getYamlStoreInfo(text: string): YamlStoreInfo {
   const yamlDoc = parseDocument(text, { keepSourceTokens: true });
+  resolveScalarAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { fileRefs: [], relationRefs: [], conditionRefs: [], contextParamRefs: [] };
 
   const modelSlice = extractModelSlice(yamlDoc, text);
@@ -488,6 +508,7 @@ export function getStoreReferenceInfo(text: string, storeInfo: YamlStoreInfo): S
   };
   const tupleFiles = new Set<string>();
   const yamlDoc = parseDocument(text);
+  resolveScalarAliases(yamlDoc);
   if (!isMap(yamlDoc.contents)) return { ...refs, tupleFiles: [] };
 
   const addTupleFile = (path: string | undefined) => {
@@ -720,10 +741,17 @@ export async function getTupleFileRefs(
   const refs = createStoreSymbolRefs();
   if (!/\.(?:json|jsonl|ya?ml)$/i.test(path)) return refs;
 
+  const anchors = new Map<string, Scalar>();
   for (const { source, offset } of getTupleChunks(path, text)) {
     await pause();
     const chunkRefs = createStoreSymbolRefs();
-    const tuples = parseDocument(source).contents;
+    const tupleDoc = parseDocument(source);
+    if (/[&*]/.test(source)) {
+      resolveScalarAliases(tupleDoc, anchors);
+      // Later chunks can use the values of these anchors, but not their positions in this chunk.
+      for (const [name, { value }] of anchors) anchors.set(name, new Scalar(value));
+    }
+    const tuples = tupleDoc.contents;
     collectTupleRefs(tuples, source, chunkRefs.relationRefs, chunkRefs.conditionRefs, chunkRefs.contextParamRefs);
     collectTupleEntityRefs(tuples, source, chunkRefs);
 

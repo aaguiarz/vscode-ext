@@ -1,4 +1,4 @@
-import { TextDocuments, _Connection } from "vscode-languageserver";
+import { ErrorCodes, ResponseError, TextDocuments, _Connection } from "vscode-languageserver";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
 
@@ -7,6 +7,7 @@ import { URI, Utils } from "vscode-uri";
 export const clientUtils = (connection: _Connection, documents: TextDocuments<TextDocument>) => {
   // Every file that was looked up, even when it did not exist, in lower case because file systems may ignore case.
   const requestedFiles = new Set<string>();
+  let supportsCurrentContents = true;
 
   const getFileContents = async (originalUri: URI, fileUri: string): Promise<{ contents: string; uri: URI }> => {
     const uri = Utils.resolvePath(originalUri, "..", fileUri);
@@ -48,16 +49,24 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     }
   };
 
-  /** Returns the text of open files with unsaved changes, by URI. The server only receives edits of OpenFGA files. */
-  const getUnsavedFiles = async (): Promise<Map<string, string>> => {
-    try {
-      const files: Record<string, string> = await connection.sendRequest("getUnsavedFiles");
-      return new Map(Object.entries(files).map(([uri, text]) => [URI.parse(uri).toString(), text]));
-    } catch (err) {
-      // Clients other than this extension may not support the request; the saved files are used instead.
-      console.error(`Unable to get unsaved files: ${err}`);
-      return new Map();
+  /**
+   * Reads the text of a file as shown in the editor, including unsaved changes. The server only receives edits of
+   * OpenFGA files, so the client is asked every time.
+   */
+  const getCurrentFileContents = async (originalUri: URI, fileUri: string): Promise<{ contents: string; uri: URI }> => {
+    const uri = Utils.resolvePath(originalUri, "..", fileUri);
+    if (supportsCurrentContents && !documents.get(uri.toString())) {
+      requestedFiles.add(uri.toString().toLowerCase());
+      try {
+        const text: string = await connection.sendRequest("getCurrentFileContents", uri.toString());
+        return { contents: text.replace(/^\uFEFF/, ""), uri };
+      } catch (err) {
+        if (!(err instanceof ResponseError) || err.code !== ErrorCodes.MethodNotFound) throw err;
+        // Clients other than this extension may not support the request; the saved files are used instead.
+        supportsCurrentContents = false;
+      }
     }
+    return getFileContents(originalUri, fileUri);
   };
 
   /** Whether a change to a file can affect the server: it is an OpenFGA file, or one that the server looked up. */
@@ -68,5 +77,5 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     );
   };
 
-  return { getFileContents, getFileUp, findStoreFiles, getUnsavedFiles, isRelevantFile };
+  return { getFileContents, getFileUp, findStoreFiles, getCurrentFileContents, isRelevantFile };
 };

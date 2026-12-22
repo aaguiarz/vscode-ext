@@ -150,6 +150,8 @@ suite("Find All References", () => {
       "macros.fga:11:47 ip",
       "macros.fga:11:80 ip",
     ]);
+    // The prefix of a byte literal is not a variable either
+    assert.deepStrictEqual(await references("macros.fga", 14, "b:"), ["macros.fga:14:23 b", "macros.fga:15:3 b"]);
   });
 
   test("Links the context of a query only to conditions that it can evaluate", async () => {
@@ -167,21 +169,29 @@ suite("Find All References", () => {
     ]);
   });
 
-  test("Reads tuple files with a byte order mark or escapes", async () => {
-    const inTupleFiles = (results: string[]) => results.filter((result) => !result.startsWith("formats"));
+  test("Reads tuples with a byte order mark, escapes, block scalars, or aliases", async () => {
+    const inTupleFiles = (results: string[]) => results.filter((result) => !/^formats.*:[1-7]:/.test(result));
     assert.deepStrictEqual(inTupleFiles(await references("formats.fga.yaml", 7, "member")), [
+      "blocks.yaml:2:13 member",
+      "blocks.yaml:4:5 member",
+      "blocks.yaml:7:13 member",
       "bom.yaml:1:17 member",
       "bom.yaml:2:13 member",
       "bom.yaml:5:13 member",
       "escaped.jsonl:1:25 member",
       "escaped.jsonl:1:45 member",
+      "formats.fga.yaml:14:15 member",
+      "formats.fga.yaml:17:15 member",
     ]);
     assert.deepStrictEqual(inTupleFiles(await references("formats.fga.yaml", 5, "group")), [
+      "blocks.yaml:2:5 group",
+      "blocks.yaml:5:19 group",
       "bom.yaml:1:9 group",
       "bom.yaml:3:11 group",
       "bom.yaml:6:11 group",
       "escaped.jsonl:1:10 group",
       "escaped.jsonl:1:63 group",
+      "formats.fga.yaml:15:20 group",
     ]);
   });
 

@@ -469,19 +469,26 @@ export function startServer(connection: _Connection) {
   connection.onReferences(async ({ textDocument, position, context }, token) => {
     const doc = documents.get(textDocument.uri);
     if (!doc) return [];
-    const unsavedFiles = await clientRequests.getUnsavedFiles();
-    const readCurrentFile: ReadExternalFile = async (baseUri, relativePath) => {
-      const uri = Utils.resolvePath(baseUri, "..", relativePath);
-      const text = unsavedFiles.get(uri.toString());
-      if (text === undefined || documents.get(uri.toString())) return readExternalFile(baseUri, relativePath);
-      return { uri, document: TextDocument.create(uri.toString(), "openfga", 0, text) };
+    // Stores can share a tuple file, so each one is read only once per request.
+    const tupleFiles = new Map<string, ReturnType<ReadExternalFile>>();
+    const readTupleFile: ReadExternalFile = (baseUri, relativePath) => {
+      const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
+      const file =
+        tupleFiles.get(key) ??
+        clientRequests.getCurrentFileContents(baseUri, relativePath).then(
+          ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
+          () => undefined,
+        );
+      tupleFiles.set(key, file);
+      return file;
     };
     const listStoreFiles = async () => {
       const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
       return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
     };
     try {
-      return await findReferences(doc, position, context.includeDeclaration, readCurrentFile, listStoreFiles, token);
+      const files = { readExternalFile, readTupleFile, listStoreFiles };
+      return await findReferences(doc, position, context.includeDeclaration, files, token);
     } catch (err) {
       if (err instanceof CancellationError) {
         return new ResponseError(LSPErrorCodes.RequestCancelled, "Find All References was cancelled");

@@ -18,7 +18,13 @@ import {
   toRange,
   typeBlocks,
 } from "./definition";
-import { StoreSymbolRefs, YamlContextParamRef, getStoreReferenceInfo, getTupleFileRefs } from "./yaml-utils";
+import {
+  StoreReferenceInfo,
+  StoreSymbolRefs,
+  YamlContextParamRef,
+  getStoreReferenceInfo,
+  getTupleFileRefs,
+} from "./yaml-utils";
 
 type ModelSource = { document: TextDocument; slice: TextSlice };
 
@@ -69,11 +75,12 @@ function findMacroScopes(code: string): (Span & { name: string })[] {
 // Find where the parameters of a condition are used in its CEL expression.
 function findParamUsages(source: string, blockEnd: number, paramNames: string[], paramsEnd: number) {
   if (!paramNames.length) return [];
-  const code = maskStringsAndComments(source.slice(0, blockEnd));
-  const bodyStart = code.indexOf("{", paramsEnd);
-  if (bodyStart < 0) return [];
+  const code = maskStringsAndComments(source.slice(paramsEnd, blockEnd));
+  const bodyIndex = code.indexOf("{");
+  if (bodyIndex < 0) return [];
+  const bodyStart = paramsEnd + bodyIndex;
   const names = new Set(paramNames);
-  const body = code.slice(bodyStart);
+  const body = code.slice(bodyIndex);
   const macroScopes = findMacroScopes(body);
   // Skip field accesses (`other.name`) and function calls (`name(...)`).
   return [...body.matchAll(/(?<![\w]|\.\s*)[A-Za-z_]\w*(?!\w|\s*\()/g)]
@@ -268,16 +275,26 @@ function createPause(token: CancellationToken): () => Promise<void> {
 /** Thrown when a request is cancelled before it finishes. */
 export class CancellationError extends Error {}
 
+const storeReferenceInfoCache = new WeakMap<TextDocument, { text: string; info: StoreReferenceInfo }>();
+
+function getCachedStoreReferenceInfo(document: TextDocument): StoreReferenceInfo {
+  const text = document.getText();
+  const cached = storeReferenceInfoCache.get(document);
+  if (cached?.text === text) return cached.info;
+  const info = getStoreReferenceInfo(text, getCachedYamlStoreInfo(document, text));
+  storeReferenceInfoCache.set(document, { text, info });
+  return info;
+}
+
 async function loadStoreOccurrences(
   document: TextDocument,
   model: ModelOccurrences,
-  readExternalFile: ReadExternalFile,
+  readTupleFile: ReadExternalFile,
   loadTupleFileRefs: LoadTupleFileRefs,
 ): Promise<Occurrence[]> {
-  const text = document.getText();
-  const info = getStoreReferenceInfo(text, getCachedYamlStoreInfo(document, text));
+  const info = getCachedStoreReferenceInfo(document);
   const tupleFiles = await Promise.all(
-    info.tupleFiles.map((path) => readExternalFile(URI.parse(document.uri), normalizeRelativePath(path))),
+    info.tupleFiles.map((path) => readTupleFile(URI.parse(document.uri), normalizeRelativePath(path))),
   );
   const tupleOccurrences = await Promise.all(
     tupleFiles.map(async (file) =>
@@ -298,17 +315,23 @@ async function loadModelSources(document: TextDocument, readExternalFile: ReadEx
   return [document, ...siblings].map(wholeDocument);
 }
 
+export type ReferenceFiles = {
+  readExternalFile: ReadExternalFile;
+  /** Reads the current text of a tuple file. These files can be large, so they should not be kept in memory. */
+  readTupleFile: ReadExternalFile;
+  /** Returns the URIs of the store files to search. */
+  listStoreFiles: () => Promise<string[]>;
+};
+
 /**
  * Finds the references to the symbol at `position` in its model, and in the store files that use the model together
- * with their tuple files. `listStoreFiles` returns the URIs of the store files to search. Throws a `CancellationError`
- * when `token` is cancelled.
+ * with their tuple files. Throws a `CancellationError` when `token` is cancelled.
  */
 export async function findReferences(
   document: TextDocument,
   position: Position,
   includeDeclaration: boolean,
-  readExternalFile: ReadExternalFile,
-  listStoreFiles: () => Promise<string[]>,
+  { readExternalFile, readTupleFile, listStoreFiles }: ReferenceFiles,
   token: CancellationToken = CancellationToken.None,
 ): Promise<Location[]> {
   const pause = createPause(token);
@@ -323,11 +346,15 @@ export async function findReferences(
     return model;
   };
 
-  const model = getModel(await loadModelSources(document, readExternalFile));
+  const modelSources = await loadModelSources(document, readExternalFile);
+  await pause();
+  const model = getModel(modelSources);
   const isStore = document.languageId === "yaml-store-openfga";
   const occurrences = model.occurrences.concat(
-    isStore ? await loadStoreOccurrences(document, model, readExternalFile, loadTupleFileRefs) : [],
+    isStore ? await loadStoreOccurrences(document, model, readTupleFile, loadTupleFileRefs) : [],
   );
+
+  await pause();
 
   const offset = document.offsetAt(position);
   const documentUri = normalizeUri(document.uri);
@@ -368,7 +395,7 @@ export async function findReferences(
         const storeOccurrences = await loadStoreOccurrences(
           store.document,
           storeModel,
-          readExternalFile,
+          readTupleFile,
           loadTupleFileRefs,
         );
         return modelOccurrences
@@ -377,6 +404,7 @@ export async function findReferences(
       }),
     );
     found = found.concat(foundInStores.flat());
+    await pause();
   }
 
   const locations = new Map<string, Location>();
