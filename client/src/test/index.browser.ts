@@ -8,9 +8,9 @@ export function run(): Promise<void> {
     });
     mocha.timeout(30000);
 
-    // bundles all files in the current directory matching `*.test`
+    // bundles all files in the current directory matching `*.test`, except for `*.node.test`, which needs Node.js
     const importAll = (r: __WebpackModuleApi.RequireContext) => r.keys().forEach(r);
-    importAll(require.context(".", true, /\.test$/));
+    importAll(require.context(".", true, /^(?!.*\.node\.test$).*\.test$/));
 
     try {
       // Run the mocha test

@@ -1,0 +1,10 @@
+module docs
+
+extend type team
+  relations
+    define can_create: member
+
+type doc
+  relations
+    define owner: [team]
+    define editor: member from owner

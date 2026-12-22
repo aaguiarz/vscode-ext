@@ -1,0 +1,40 @@
+model: |
+  model
+    schema 1.1
+  type user
+  type folder
+    relations
+      define viewer: [user with not_expired]
+  type document
+    relations
+      define parent: [folder]
+      define viewer: viewer from parent
+      define editor: [user with is_open]
+  condition not_expired(expires: int) {
+    expires > 0
+  }
+  condition is_open(expires: int) {
+    expires > 1
+  }
+tests:
+  - name: contexts
+    check:
+      - user: user:anne
+        object: document:1
+        context:
+          expires: 1
+        assertions:
+          viewer: true
+      - user: user:anne
+        object: document:1
+        context:
+          expires: 2
+        assertions:
+          editor: true
+      - user: user:anne
+        object: document:1
+        context:
+          expires: 3
+        assertions:
+          viewer: true
+          editor: true

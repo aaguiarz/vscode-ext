@@ -1,0 +1,8 @@
+- user: |-
+    group:f#member
+  relation: >-
+    member
+  object: &shared group:g
+- user: user:carl
+  relation: member
+  object: *shared

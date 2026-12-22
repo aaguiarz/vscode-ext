@@ -1,0 +1,6 @@
+module docs
+
+type doc
+  relations
+    define owner: [team, org]
+    define editor: member from owner

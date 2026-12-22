@@ -1,0 +1,5 @@
+module org
+
+type org
+  relations
+    define member: [user]

@@ -16,6 +16,8 @@ import {
   DocumentUri,
   DocumentDiagnosticReport,
   DocumentDiagnosticParams,
+  LSPErrorCodes,
+  ResponseError,
 } from "vscode-languageserver";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -54,6 +56,7 @@ import {
   mergeModelIndexes,
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
+import { CancellationError, evictTupleFileRefs, findReferences } from "./references";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -94,6 +97,7 @@ export function startServer(connection: _Connection) {
         hoverProvider: true,
         documentSymbolProvider: true,
         definitionProvider: true,
+        referencesProvider: true,
         documentLinkProvider: {
           resolveProvider: false,
         },
@@ -147,9 +151,12 @@ export function startServer(connection: _Connection) {
     connection.languages.diagnostics.refresh();
   });
 
-  connection.onDidChangeWatchedFiles(() => {
+  connection.onDidChangeWatchedFiles(({ changes }) => {
+    // The client watches every JSON, YAML, and CSV file, because any of them can hold tuples.
+    if (!changes.some(({ uri }) => clientRequests.isRelevantFile(uri))) return;
     clearCompletionCaches();
     externalFileCache.clear();
+    for (const { uri } of changes) evictTupleFileRefs(uri);
     // Revalidate all open text documents
     connection.languages.diagnostics.refresh();
   });
@@ -457,6 +464,37 @@ export function startServer(connection: _Connection) {
   connection.onDefinition(async ({ textDocument, position }) => {
     const doc = documents.get(textDocument.uri);
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
+  });
+
+  connection.onReferences(async ({ textDocument, position, context }, token) => {
+    const doc = documents.get(textDocument.uri);
+    if (!doc) return [];
+    // Stores can share a tuple file, so each one is read only once per request.
+    const tupleFiles = new Map<string, ReturnType<ReadExternalFile>>();
+    const readTupleFile: ReadExternalFile = (baseUri, relativePath) => {
+      const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
+      const file =
+        tupleFiles.get(key) ??
+        clientRequests.getCurrentFileContents(baseUri, relativePath).then(
+          ({ uri, contents }) => ({ uri, document: TextDocument.create(uri.toString(), "openfga", 0, contents) }),
+          () => undefined,
+        );
+      tupleFiles.set(key, file);
+      return file;
+    };
+    const listStoreFiles = async () => {
+      const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
+      return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
+    };
+    try {
+      const files = { readExternalFile, readTupleFile, listStoreFiles };
+      return await findReferences(doc, position, context.includeDeclaration, files, token);
+    } catch (err) {
+      if (err instanceof CancellationError) {
+        return new ResponseError(LSPErrorCodes.RequestCancelled, "Find All References was cancelled");
+      }
+      throw err;
+    }
   });
 
   connection.onDocumentLinks(({ textDocument }) => {

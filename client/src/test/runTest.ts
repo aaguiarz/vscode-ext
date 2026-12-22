@@ -16,8 +16,11 @@ async function main() {
     // Passed to --extensionTestsPath
     const extensionTestsPath = path.resolve(__dirname, "./index.node");
 
+    // Open the fixtures as a workspace, so the extension can search them
+    const launchArgs = process.env.CODE_TESTS_WORKSPACE ? [process.env.CODE_TESTS_WORKSPACE] : [];
+
     // Download VS Code, unzip it and run the integration test
-    await runTests({ extensionDevelopmentPath, extensionTestsPath });
+    await runTests({ extensionDevelopmentPath, extensionTestsPath, launchArgs });
   } catch (err) {
     console.error("Failed to run tests: " + err);
     process.exit(1);

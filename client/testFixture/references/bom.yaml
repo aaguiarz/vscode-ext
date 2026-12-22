@@ -1,0 +1,6 @@
+﻿- user: group:a#member
+  relation: member
+  object: group:b
+- user: user:anne
+  relation: member
+  object: group:c

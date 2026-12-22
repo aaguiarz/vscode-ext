@@ -1,0 +1,16 @@
+model
+  schema 1.1
+
+type user
+
+type network
+  relations
+    define can_connect: [user with allowed_ip]
+
+condition allowed_ip(ip: string, ips: list<string>) {
+  ips.exists(ip, ip == "x" && (ip != "y")) || ip in ips.filter(other, other != ip)
+}
+
+condition bytes_match(b: bool) {
+  b && b"x" == B'x'
+}
