@@ -54,6 +54,7 @@ import {
   mergeModelIndexes,
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
+import { findReferences } from "./references";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -94,6 +95,7 @@ export function startServer(connection: _Connection) {
         hoverProvider: true,
         documentSymbolProvider: true,
         definitionProvider: true,
+        referencesProvider: true,
         documentLinkProvider: {
           resolveProvider: false,
         },
@@ -457,6 +459,15 @@ export function startServer(connection: _Connection) {
   connection.onDefinition(async ({ textDocument, position }) => {
     const doc = documents.get(textDocument.uri);
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
+  });
+
+  connection.onReferences(async ({ textDocument, position, context }) => {
+    const doc = documents.get(textDocument.uri);
+    if (!doc) return [];
+    return findReferences(doc, position, context.includeDeclaration, readExternalFile, async () => {
+      const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
+      return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
+    });
   });
 
   connection.onDocumentLinks(({ textDocument }) => {

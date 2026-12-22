@@ -1,0 +1,7 @@
+module core
+
+type user
+
+type team
+  relations
+    define member: [user]

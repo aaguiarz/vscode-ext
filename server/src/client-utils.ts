@@ -32,5 +32,15 @@ export const clientUtils = (connection: _Connection, documents: TextDocuments<Te
     }
   };
 
-  return { getFileContents, getFileUp };
+  const findStoreFiles = async (): Promise<string[]> => {
+    try {
+      return await connection.sendRequest("findStoreFiles");
+    } catch (err) {
+      // Clients other than this extension may not support the request; open store files are still searched.
+      console.error(`Unable to list store files: ${err}`);
+      return [];
+    }
+  };
+
+  return { getFileContents, getFileUp, findStoreFiles };
 };

@@ -1,0 +1,5 @@
+model_file: ./fga.mod
+tuples:
+  - user: user:anne
+    relation: member
+    object: team:a

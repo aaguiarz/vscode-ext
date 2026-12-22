@@ -1,0 +1,23 @@
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user, group#member]
+
+type folder
+  relations
+    define viewer: [user, group#member with non_expired]
+
+type document
+  relations
+    define parent: [folder, group]
+    define viewer: [user] or viewer from parent
+    define member: [user]
+    define can_view: viewer and member # viewer comment
+
+condition non_expired(now: timestamp, expires: timestamp) {
+  now < expires && "now" != "expires" // now
+}

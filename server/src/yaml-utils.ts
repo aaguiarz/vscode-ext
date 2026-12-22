@@ -215,6 +215,22 @@ export type YamlStoreInfo = {
   contextParamRefs: YamlContextParamRef[];
 };
 
+export type YamlTypeRef = {
+  type: string;
+  start: number;
+  end: number;
+};
+
+// Symbols found in tuples and tests, including the ones Go to Definition does not offer (types and `type:id#relation`).
+export type StoreSymbolRefs = {
+  typeRefs: YamlTypeRef[];
+  relationRefs: YamlRelationRef[];
+  conditionRefs: YamlConditionRef[];
+  contextParamRefs: YamlContextParamRef[];
+};
+
+export type StoreReferenceInfo = StoreSymbolRefs & { tupleFiles: string[] };
+
 function getScalarSpan(node: unknown, text: string): { value: string; start: number; end: number } | undefined {
   if (!isScalar(node) || typeof node.value !== "string" || !node.value.length || !node.range) return undefined;
   let [start, end] = node.range;
@@ -379,6 +395,244 @@ export function getYamlStoreInfo(text: string): YamlStoreInfo {
   }
 
   return { modelSlice, modelFile, fileRefs, relationRefs, conditionRefs, contextParamRefs };
+}
+
+function createStoreSymbolRefs(): StoreSymbolRefs {
+  return { typeRefs: [], relationRefs: [], conditionRefs: [], contextParamRefs: [] };
+}
+
+// Collect the type and userset relation of `type:id`, `type:*`, and `type:id#relation`. `toOffset` maps an index in
+// `value` to its document offset.
+function collectEntityRefs(value: string, toOffset: (index: number) => number, refs: StoreSymbolRefs): void {
+  const colon = value.indexOf(":");
+  if (colon <= 0) return;
+  const type = value.slice(0, colon);
+  refs.typeRefs.push({ type, start: toOffset(0), end: toOffset(colon - 1) + 1 });
+  const hash = value.indexOf("#", colon);
+  if (hash < 0 || hash === value.length - 1) return;
+  refs.relationRefs.push({
+    ownerType: type,
+    relation: value.slice(hash + 1),
+    start: toOffset(hash + 1),
+    end: toOffset(value.length - 1) + 1,
+  });
+}
+
+function getItems(node: unknown): unknown[] {
+  return isSeq(node) ? node.items : [];
+}
+
+function collectEntityNodes(nodes: unknown[], text: string, refs: StoreSymbolRefs): void {
+  for (const node of nodes) {
+    const span = getScalarSpan(node, text);
+    // Skip scalars whose source text differs from their value, such as ones with escapes.
+    if (!span || text.slice(span.start, span.end) !== span.value) continue;
+    collectEntityRefs(span.value, (index) => span.start + index, refs);
+  }
+}
+
+function collectTypeNode(node: unknown, text: string, refs: StoreSymbolRefs): string | undefined {
+  const span = getScalarSpan(node, text);
+  if (span) refs.typeRefs.push({ type: span.value, start: span.start, end: span.end });
+  return span?.value;
+}
+
+function collectTupleEntityRefs(tuples: unknown, text: string, refs: StoreSymbolRefs): void {
+  for (const tuple of getItems(tuples)) {
+    if (isMap(tuple)) collectEntityNodes([tuple.get("user", true), tuple.get("object", true)], text, refs);
+  }
+}
+
+/** Collects every type, relation, condition, and context parameter used by a store file, plus its tuple files. */
+export function getStoreReferenceInfo(text: string, storeInfo: YamlStoreInfo): StoreReferenceInfo {
+  const refs: StoreSymbolRefs = {
+    typeRefs: [],
+    relationRefs: [...storeInfo.relationRefs],
+    conditionRefs: storeInfo.conditionRefs,
+    contextParamRefs: storeInfo.contextParamRefs,
+  };
+  const tupleFiles = new Set<string>();
+  const yamlDoc = parseDocument(text);
+  if (!isMap(yamlDoc.contents)) return { ...refs, tupleFiles: [] };
+
+  const addTupleFile = (path: string | undefined) => {
+    if (path) tupleFiles.add(path);
+  };
+  addTupleFile(getStringField(yamlDoc.contents, "tuple_file"));
+  for (const item of getItems(yamlDoc.get("tuple_files", true))) addTupleFile(getScalarSpan(item, text)?.value);
+  collectTupleEntityRefs(yamlDoc.get("tuples", true), text, refs);
+
+  for (const test of getItems(yamlDoc.get("tests", true))) {
+    if (!isMap(test)) continue;
+    addTupleFile(getStringField(test, "tuple_file"));
+    collectTupleEntityRefs(test.get("tuples", true), text, refs);
+
+    for (const check of getItems(test.get("check", true))) {
+      if (!isMap(check)) continue;
+      const objects = getItems(check.get("objects", true));
+      collectEntityNodes(
+        [check.get("user", true), ...getItems(check.get("users", true)), check.get("object", true), ...objects],
+        text,
+        refs,
+      );
+      // Assertions of grouped `objects` apply to the relation of every listed type.
+      const objectTypes = new Set(objects.map((node) => extractObjectType(getScalarSpan(node, text)?.value)));
+      for (const type of objectTypes) {
+        collectAssertionRelationRefs(check.get("assertions", true), type, text, refs.relationRefs);
+      }
+    }
+
+    for (const listObjects of getItems(test.get("list_objects", true))) {
+      if (!isMap(listObjects)) continue;
+      collectEntityNodes([listObjects.get("user", true)], text, refs);
+      collectTypeNode(listObjects.get("type", true), text, refs);
+      const assertions = listObjects.get("assertions", true);
+      for (const pair of isMap(assertions) ? assertions.items : []) {
+        collectEntityNodes(getItems(pair.value), text, refs);
+      }
+    }
+
+    for (const listUsers of getItems(test.get("list_users", true))) {
+      if (!isMap(listUsers)) continue;
+      collectEntityNodes([listUsers.get("object", true)], text, refs);
+      for (const filter of getItems(listUsers.get("user_filter", true))) {
+        if (!isMap(filter)) continue;
+        const ownerType = collectTypeNode(filter.get("type", true), text, refs);
+        const relation = getScalarSpan(filter.get("relation", true), text);
+        if (ownerType && relation) {
+          refs.relationRefs.push({ ownerType, relation: relation.value, start: relation.start, end: relation.end });
+        }
+      }
+      const assertions = listUsers.get("assertions", true);
+      for (const pair of isMap(assertions) ? assertions.items : []) {
+        if (isMap(pair.value)) collectEntityNodes(getItems(pair.value.get("users", true)), text, refs);
+      }
+    }
+  }
+  return { ...refs, tupleFiles: [...tupleFiles] };
+}
+
+type CsvCell = { value: string; offsets: number[] };
+
+// Parse CSV into cells that remember the source offset of each character, so quoted cells still map to exact ranges.
+function parseCsvCells(text: string): CsvCell[][] {
+  const rows: CsvCell[][] = [];
+  let row: CsvCell[] = [];
+  let cell: CsvCell = { value: "", offsets: [] };
+  let inQuotes = false;
+
+  const endCell = () => {
+    const leading = cell.value.length - cell.value.trimStart().length;
+    const value = cell.value.trim();
+    row.push({ value, offsets: cell.offsets.slice(leading, leading + value.length) });
+    cell = { value: "", offsets: [] };
+  };
+  const endRow = () => {
+    endCell();
+    if (row.some(({ value }) => value)) rows.push(row);
+    row = [];
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === '"') {
+      if (!inQuotes || text[i + 1] !== '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      i++;
+    } else if (!inQuotes && char === ",") {
+      endCell();
+      continue;
+    } else if (!inQuotes && (char === "\n" || char === "\r")) {
+      endRow();
+      continue;
+    }
+    cell.value += char;
+    cell.offsets.push(i);
+  }
+  endRow();
+  return rows;
+}
+
+function getCsvTupleRefs(text: string): StoreSymbolRefs {
+  const refs = createStoreSymbolRefs();
+  const [header, ...rows] = parseCsvCells(text);
+  if (!header) return refs;
+  const columns = new Map(header.map(({ value }, index) => [value.toLowerCase(), index]));
+
+  for (const row of rows) {
+    const getCell = (column: string): CsvCell | undefined => {
+      const cell = row[columns.get(column) ?? -1];
+      return cell?.value ? cell : undefined;
+    };
+    const span = ({ offsets }: CsvCell) => ({ start: offsets[0], end: offsets[offsets.length - 1] + 1 });
+
+    for (const column of ["user", "object"]) {
+      const cell = getCell(column);
+      if (cell) collectEntityRefs(cell.value, (index) => cell.offsets[index], refs);
+    }
+    const userType = getCell("user_type");
+    const objectType = getCell("object_type");
+    for (const cell of [userType, objectType]) {
+      if (cell) refs.typeRefs.push({ type: cell.value, ...span(cell) });
+    }
+    const userRelation = getCell("user_relation");
+    if (userType && userRelation) {
+      refs.relationRefs.push({ ownerType: userType.value, relation: userRelation.value, ...span(userRelation) });
+    }
+    const relation = getCell("relation");
+    const ownerType = objectType?.value ?? extractObjectType(getCell("object")?.value);
+    if (ownerType && relation) {
+      refs.relationRefs.push({ ownerType, relation: relation.value, ...span(relation) });
+    }
+
+    const condition = getCell("condition_name");
+    if (!condition) continue;
+    refs.conditionRefs.push({ condition: condition.value, ...span(condition) });
+    const context = getCell("condition_context");
+    if (!context) continue;
+    const params: YamlContextParamRef[] = [];
+    collectContextParamRefs(parseDocument(context.value).contents, condition.value, context.value, params);
+    for (const param of params) {
+      refs.contextParamRefs.push({
+        ...param,
+        start: context.offsets[param.start],
+        end: context.offsets[param.end - 1] + 1,
+      });
+    }
+  }
+  return refs;
+}
+
+/** Collects the symbols used by an external tuple file, using the same formats as the FGA CLI. */
+export function getTupleFileRefs(path: string, text: string): StoreSymbolRefs {
+  if (/\.csv$/i.test(path)) return getCsvTupleRefs(text);
+  const refs = createStoreSymbolRefs();
+  if (!/\.(?:json|jsonl|ya?ml)$/i.test(path)) return refs;
+
+  if (!/\.jsonl$/i.test(path)) {
+    const tuples = parseDocument(text).contents;
+    collectTupleRefs(tuples, text, refs.relationRefs, refs.conditionRefs, refs.contextParamRefs);
+    collectTupleEntityRefs(tuples, text, refs);
+    return refs;
+  }
+
+  // Each JSONL line is a tuple, while the other formats hold a list of them.
+  for (const line of text.matchAll(/[^\r\n]+/g)) {
+    const source = `[${line[0]}]`;
+    const lineRefs = getTupleFileRefs("line.json", source);
+    const shift = <T extends { start: number; end: number }>(ref: T): T => ({
+      ...ref,
+      start: ref.start + line.index - 1,
+      end: ref.end + line.index - 1,
+    });
+    refs.typeRefs.push(...lineRefs.typeRefs.map(shift));
+    refs.relationRefs.push(...lineRefs.relationRefs.map(shift));
+    refs.conditionRefs.push(...lineRefs.conditionRefs.map(shift));
+    refs.contextParamRefs.push(...lineRefs.contextParamRefs.map(shift));
+  }
+  return refs;
 }
 
 export function getModFileEntries(text: string): YamlFileRef[] {

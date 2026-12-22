@@ -6,6 +6,10 @@ export interface ReadFileFunction {
   (uri: URI, file: string, resourceConfig?: { scheme: string; authority: string | undefined }): Promise<string>;
 }
 
+// Lists the store files of the workspace, so the server can find references in files that are not open.
+export const findStoreFiles = async (): Promise<string[]> =>
+  (await workspace.findFiles("**/*.{fga,openfga}.yaml", "**/node_modules/**")).map((uri) => uri.toString());
+
 export const transformDSLCommand = async (readFile: ReadFileFunction) => {
   const activeEditor = window.activeTextEditor;
   if (!activeEditor) {

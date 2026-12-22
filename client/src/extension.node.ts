@@ -4,7 +4,7 @@ import { workspace, ExtensionContext, commands, Uri } from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions, TransportKind } from "vscode-languageclient/node";
 
 import { URI, Utils } from "vscode-uri";
-import { transformDSLCommand } from "./extension.common";
+import { findStoreFiles, transformDSLCommand } from "./extension.common";
 
 let client: LanguageClient;
 
@@ -25,9 +25,7 @@ export function activate(context: ExtensionContext) {
     },
     documentSelector: [{ language: "openfga" }, { language: "yaml-store-openfga" }, { language: "mod-openfga" }],
     synchronize: {
-      fileEvents: workspace.createFileSystemWatcher(
-        "**/?(fga.mod|*.{fga.yaml,fga,openfga,openfga.yaml,yml,yaml,json,csv})",
-      ),
+      fileEvents: workspace.createFileSystemWatcher("**/{fga.mod,*.fga,*.openfga,*.yaml,*.yml,*.json,*.jsonl,*.csv}"),
     },
   };
 
@@ -48,6 +46,8 @@ export function activate(context: ExtensionContext) {
   client.onRequest("getFileContents", async (uri) => {
     return (await workspace.fs.readFile(Uri.parse(uri))).toString();
   });
+
+  client.onRequest("findStoreFiles", findStoreFiles);
 
   context.subscriptions.push(transformCommand);
 }

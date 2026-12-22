@@ -1,0 +1,45 @@
+model_file: ./model.fga
+tuple_files:
+  - ./tuples.csv
+  - ./tuples.json
+tuples:
+  - user: group:eng#member
+    relation: viewer
+    object: folder:1
+    condition:
+      name: non_expired
+      context:
+        expires: "2030-01-01T00:00:00Z"
+tests:
+  - name: viewers
+    tuple_file: ./tuples.jsonl
+    check:
+      - user: user:anne
+        object: document:1
+        context:
+          now: "2026-01-01T00:00:00Z"
+        assertions:
+          viewer: true
+      - users:
+          - user:anne
+          - "group:eng#member"
+        objects:
+          - folder:1
+          - document:1
+        assertions:
+          viewer: true
+    list_objects:
+      - user: user:anne
+        type: folder
+        assertions:
+          viewer:
+            - folder:1
+    list_users:
+      - object: folder:1
+        user_filter:
+          - type: group
+            relation: member
+        assertions:
+          viewer:
+            users:
+              - group:eng#member

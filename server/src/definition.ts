@@ -21,9 +21,9 @@ export type ReadExternalFile = (
   relativePath: string,
 ) => Promise<{ uri: URI; document: TextDocument } | undefined>;
 
-type Span = { start: number; end: number };
-type Identifier = Span & { name: string };
-type Declaration = {
+export type Span = { start: number; end: number };
+export type Identifier = Span & { name: string };
+export type Declaration = {
   kind: "type" | "relation" | "condition" | "conditionParam";
   name: string;
   ownerType?: string;
@@ -33,9 +33,9 @@ type Declaration = {
   range: Span;
 };
 type Relation = { declaration: Declaration; directTypes: string[] };
-type TypeDefinition = { declaration: Declaration; relations: Relation[] };
-type ConditionDefinition = { declaration: Declaration; parameters: Declaration[] };
-type Reference =
+export type TypeDefinition = { declaration: Declaration; relations: Relation[] };
+export type ConditionDefinition = { declaration: Declaration; parameters: Declaration[] };
+export type Reference =
   | { kind: "type"; identifier: Identifier; fromExtension?: boolean }
   | { kind: "relation"; identifier: Identifier; type: string; tupleset?: string }
   | { kind: "condition"; identifier: Identifier };
@@ -69,18 +69,18 @@ function declarationRange(
 const commentOrStringPattern =
   /\/\/[^\r\n]*|\b[bB]?[rR]"""[\s\S]*?"""|\b[bB]?[rR]'''[\s\S]*?'''|\b[bB]?[rR]"[^"\r\n]*"|\b[bB]?[rR]'[^'\r\n]*'|"""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|((?:^|[ \t])#[^\r\n]*)/gm;
 
-function stripComments(source: string): string {
+export function stripComments(source: string): string {
   return source.replace(commentOrStringPattern, (match, comment: string | undefined) =>
     comment ? " ".repeat(comment.length) : match,
   );
 }
 
 // Mask strings and comments with equal-length spaces (keeping line breaks) for header scanning inside CEL bodies.
-function maskStringsAndComments(source: string): string {
+export function maskStringsAndComments(source: string): string {
   return source.replace(commentOrStringPattern, (match) => match.replace(/[^\r\n]/g, " "));
 }
 
-type TextSlice = { start: number; end: number };
+export type TextSlice = { start: number; end: number };
 type TypeBlock = TextSlice & { typeName: string; isExtension: boolean; moduleName?: string };
 type ConditionBlock = TextSlice & { conditionName: string; moduleName?: string };
 
@@ -90,7 +90,7 @@ const moduleHeaderPattern = new RegExp(`^\\s*module\\s+(${identifierPattern})(?:
 const conditionHeaderPattern = /^\s*condition(?:\s|$)/;
 const conditionDeclPattern = new RegExp(`^\\s*condition\\s+(${identifierPattern})(?:\\s*\\(|\\s*$)`);
 
-function conditionBlocks(source: string): ConditionBlock[] {
+export function conditionBlocks(source: string): ConditionBlock[] {
   const masked = maskStringsAndComments(source);
   const blocks: ConditionBlock[] = [];
   let current: { start: number; conditionName: string; moduleName?: string } | undefined;
@@ -125,7 +125,7 @@ function conditionBlocks(source: string): ConditionBlock[] {
   return blocks;
 }
 
-function parseConditionBlock(source: string, block: ConditionBlock): ConditionDefinition[] {
+export function parseConditionBlock(source: string, block: ConditionBlock): ConditionDefinition[] {
   const offsetDelta = block.start - 1;
   const lexer = new OpenFGALexer(
     new antlr.InputStream(`\n${source.slice(block.start, block.end)}`) as antlr.CharStream,
@@ -186,7 +186,7 @@ function parseConditionBlock(source: string, block: ConditionBlock): ConditionDe
 }
 
 // Split into per-type slices so an incomplete `define` in one type does not cause ANTLR to consume the following `type` keyword.
-function typeBlocks(source: string): TypeBlock[] {
+export function typeBlocks(source: string): TypeBlock[] {
   const blocks: TypeBlock[] = [];
   let current: { start: number; typeName: string; isExtension: boolean; moduleName?: string } | undefined;
   let currentModule: string | undefined;
@@ -227,7 +227,7 @@ function typeBlocks(source: string): TypeBlock[] {
   return blocks;
 }
 
-function parseBlock(source: string, block: TypeBlock): { types: TypeDefinition[]; references: Reference[] } {
+export function parseBlock(source: string, block: TypeBlock): { types: TypeDefinition[]; references: Reference[] } {
   const offsetDelta = block.start - 1;
   const lexer = new OpenFGALexer(
     new antlr.InputStream(`\n${source.slice(block.start, block.end)}`) as antlr.CharStream,
@@ -330,7 +330,7 @@ function parseBlock(source: string, block: TypeBlock): { types: TypeDefinition[]
   return { types, references };
 }
 
-function toRange(document: TextDocument, span: Span): Range {
+export function toRange(document: TextDocument, span: Span): Range {
   return { start: document.positionAt(span.start), end: document.positionAt(span.end) };
 }
 
@@ -352,13 +352,13 @@ type SymbolResolution =
 
 export type SymbolHoverResult = { handled: false } | { handled: true; hover?: Hover };
 
-function spanContains(span: Span, offset: number, inclusiveEnd: boolean): boolean {
+export function spanContains(span: Span, offset: number, inclusiveEnd: boolean): boolean {
   return span.start <= offset && (inclusiveEnd ? offset <= span.end : offset < span.end);
 }
 
 const yamlStoreInfoCache = new WeakMap<TextDocument, { version: number; text: string; info: YamlStoreInfo }>();
 
-function getCachedYamlStoreInfo(document: TextDocument, text: string): YamlStoreInfo {
+export function getCachedYamlStoreInfo(document: TextDocument, text: string): YamlStoreInfo {
   const cached = yamlStoreInfoCache.get(document);
   if (cached && cached.version === document.version && cached.text === text) {
     return cached.info;
@@ -447,7 +447,7 @@ function getParsedTypesForNames(sources: ParsedDslSource[], names: Set<string>):
   return result;
 }
 
-async function loadSiblingModuleDocuments(
+export async function loadSiblingModuleDocuments(
   document: TextDocument,
   readExternalFile: ReadExternalFile | undefined,
 ): Promise<TextDocument[]> {
@@ -680,7 +680,7 @@ async function loadExternalModelDocuments(
   return [loaded.document];
 }
 
-async function loadYamlModelSources(
+export async function loadYamlModelSources(
   document: TextDocument,
   storeInfo: YamlStoreInfo,
   readExternalFile: ReadExternalFile | undefined,
@@ -855,7 +855,7 @@ function isLocalFilePath(path: string): boolean {
   return path.trim().length > 0 && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(path) && !/^[a-zA-Z]:[\\/]/.test(path);
 }
 
-function normalizeRelativePath(path: string): string {
+export function normalizeRelativePath(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
