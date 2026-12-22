@@ -4,7 +4,7 @@ import { workspace, ExtensionContext, commands, Uri } from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions, TransportKind } from "vscode-languageclient/node";
 
 import { URI, Utils } from "vscode-uri";
-import { findStoreFiles, transformDSLCommand } from "./extension.common";
+import { findStoreFiles, getUnsavedFiles, transformDSLCommand } from "./extension.common";
 
 let client: LanguageClient;
 
@@ -48,6 +48,8 @@ export function activate(context: ExtensionContext) {
   });
 
   client.onRequest("findStoreFiles", findStoreFiles);
+
+  client.onRequest("getUnsavedFiles", getUnsavedFiles);
 
   context.subscriptions.push(transformCommand);
 }

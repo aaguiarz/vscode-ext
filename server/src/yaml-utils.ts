@@ -515,8 +515,7 @@ export function getStoreReferenceInfo(text: string, storeInfo: YamlStoreInfo): S
 type CsvCell = { value: string; offsets: number[] };
 
 // Parse CSV into cells that remember the source offset of each character, so quoted cells still map to exact ranges.
-function parseCsvCells(text: string): CsvCell[][] {
-  const rows: CsvCell[][] = [];
+function* parseCsvRows(text: string): Generator<CsvCell[]> {
   let row: CsvCell[] = [];
   let cell: CsvCell = { value: "", offsets: [] };
   let inQuotes = false;
@@ -529,8 +528,9 @@ function parseCsvCells(text: string): CsvCell[][] {
   };
   const endRow = () => {
     endCell();
-    if (row.some(({ value }) => value)) rows.push(row);
+    const cells = row;
     row = [];
+    return cells.some(({ value }) => value) ? [cells] : [];
   };
 
   for (let i = 0; i < text.length; i++) {
@@ -545,25 +545,28 @@ function parseCsvCells(text: string): CsvCell[][] {
       endCell();
       continue;
     } else if (!inQuotes && (char === "\n" || char === "\r")) {
-      endRow();
+      yield* endRow();
       continue;
     }
     cell.value += char;
     cell.offsets.push(i);
   }
-  endRow();
-  return rows;
+  yield* endRow();
 }
 
-function getCsvTupleRefs(text: string): StoreSymbolRefs {
+async function getCsvTupleRefs(text: string, pause: () => Promise<void>): Promise<StoreSymbolRefs> {
   const refs = createStoreSymbolRefs();
-  const [header, ...rows] = parseCsvCells(text);
-  if (!header) return refs;
-  const columns = new Map(header.map(({ value }, index) => [value.toLowerCase(), index]));
+  let columns: Map<string, number> | undefined;
 
-  for (const row of rows) {
+  for (const row of parseCsvRows(text)) {
+    if (!columns) {
+      columns = new Map(row.map(({ value }, index) => [value.toLowerCase(), index]));
+      continue;
+    }
+    await pause();
+    const columnIndexes = columns;
     const getCell = (column: string): CsvCell | undefined => {
-      const cell = row[columns.get(column) ?? -1];
+      const cell = row[columnIndexes.get(column) ?? -1];
       return cell?.value ? cell : undefined;
     };
     const span = ({ offsets }: CsvCell) => ({ start: offsets[0], end: offsets[offsets.length - 1] + 1 });
@@ -605,32 +608,86 @@ function getCsvTupleRefs(text: string): StoreSymbolRefs {
   return refs;
 }
 
-/** Collects the symbols used by an external tuple file, using the same formats as the FGA CLI. */
-export function getTupleFileRefs(path: string, text: string): StoreSymbolRefs {
-  if (/\.csv$/i.test(path)) return getCsvTupleRefs(text);
+type TupleChunk = { source: string; offset: number };
+
+const tuplesPerChunk = 50;
+
+// Split a tuple file into small lists of tuples, because the YAML parser is slow and cannot be interrupted. `offset` is
+// the position of `source` in the file. A file with an unexpected layout is returned whole.
+function* getTupleChunks(path: string, text: string): Generator<TupleChunk> {
+  if (/\.jsonl$/i.test(path)) {
+    // Each line is a tuple, while the other formats hold a list of them.
+    for (const line of text.matchAll(/[^\r\n]+/g)) yield { source: `[${line[0]}]`, offset: line.index - 1 };
+    return;
+  }
+
+  const starts: number[] = [];
+  let end = text.length;
+  const isJson = /\.json$/i.test(path);
+  if (isJson && /^\s*\[/.test(text)) {
+    let depth = 0;
+    let isClosed = false;
+    for (const { 0: token, index } of text.matchAll(/"[^"\\]*(?:\\[^][^"\\]*)*"|[[\]{},]/g)) {
+      if (token === "[" || token === "{") {
+        if (++depth === 1) starts.push(index + 1);
+      } else if (token === "]" || token === "}") {
+        if (--depth === 0) {
+          end = index;
+          isClosed = true;
+          break;
+        }
+      } else if (token === "," && depth === 1) {
+        starts.push(index + 1);
+      }
+    }
+    if (!isClosed) starts.length = 0;
+  } else if (!isJson && /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)) {
+    // Nothing inside an item can start at the first column, so each dash there starts a tuple.
+    for (const { index } of text.matchAll(/^-(?=\s)/gm)) starts.push(index);
+    if (/^(?:---|\.\.\.)(?=\s|$)/m.test(text.slice(starts[0]))) starts.length = 0;
+  }
+
+  if (!starts.length) {
+    yield { source: text, offset: 0 };
+    return;
+  }
+  for (let i = 0; i < starts.length; i += tuplesPerChunk) {
+    const next = starts[i + tuplesPerChunk];
+    if (isJson) {
+      yield { source: `[${text.slice(starts[i], next === undefined ? end : next - 1)}]`, offset: starts[i] - 1 };
+    } else {
+      yield { source: text.slice(starts[i], next ?? end), offset: starts[i] };
+    }
+  }
+}
+
+/**
+ * Collects the symbols used by an external tuple file, using the same formats as the FGA CLI. `pause` is called
+ * regularly, so that a large file does not block other requests.
+ */
+export async function getTupleFileRefs(
+  path: string,
+  text: string,
+  pause: () => Promise<void>,
+): Promise<StoreSymbolRefs> {
+  if (/\.csv$/i.test(path)) return getCsvTupleRefs(text, pause);
   const refs = createStoreSymbolRefs();
   if (!/\.(?:json|jsonl|ya?ml)$/i.test(path)) return refs;
 
-  if (!/\.jsonl$/i.test(path)) {
-    const tuples = parseDocument(text).contents;
-    collectTupleRefs(tuples, text, refs.relationRefs, refs.conditionRefs, refs.contextParamRefs);
-    collectTupleEntityRefs(tuples, text, refs);
-    return refs;
-  }
+  for (const { source, offset } of getTupleChunks(path, text)) {
+    await pause();
+    const chunkRefs = createStoreSymbolRefs();
+    const tuples = parseDocument(source).contents;
+    collectTupleRefs(tuples, source, chunkRefs.relationRefs, chunkRefs.conditionRefs, chunkRefs.contextParamRefs);
+    collectTupleEntityRefs(tuples, source, chunkRefs);
 
-  // Each JSONL line is a tuple, while the other formats hold a list of them.
-  for (const line of text.matchAll(/[^\r\n]+/g)) {
-    const source = `[${line[0]}]`;
-    const lineRefs = getTupleFileRefs("line.json", source);
-    const shift = <T extends { start: number; end: number }>(ref: T): T => ({
-      ...ref,
-      start: ref.start + line.index - 1,
-      end: ref.end + line.index - 1,
-    });
-    refs.typeRefs.push(...lineRefs.typeRefs.map(shift));
-    refs.relationRefs.push(...lineRefs.relationRefs.map(shift));
-    refs.conditionRefs.push(...lineRefs.conditionRefs.map(shift));
-    refs.contextParamRefs.push(...lineRefs.contextParamRefs.map(shift));
+    const addTo = <T extends { start: number; end: number }>(target: T[], items: T[]) => {
+      for (const item of items) target.push({ ...item, start: item.start + offset, end: item.end + offset });
+    };
+    addTo(refs.typeRefs, chunkRefs.typeRefs);
+    addTo(refs.relationRefs, chunkRefs.relationRefs);
+    addTo(refs.conditionRefs, chunkRefs.conditionRefs);
+    addTo(refs.contextParamRefs, chunkRefs.contextParamRefs);
   }
   return refs;
 }

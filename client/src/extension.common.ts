@@ -10,6 +10,15 @@ export interface ReadFileFunction {
 export const findStoreFiles = async (): Promise<string[]> =>
   (await workspace.findFiles("**/*.{fga,openfga}.yaml", "**/node_modules/**")).map((uri) => uri.toString());
 
+// Returns the text of files with unsaved changes. The server is only notified about edits of OpenFGA files, but models
+// also refer to tuples in JSON, YAML, and CSV files.
+export const getUnsavedFiles = (): Record<string, string> =>
+  Object.fromEntries(
+    workspace.textDocuments
+      .filter(({ isDirty, uri }) => isDirty && /\.(?:json|jsonl|csv|ya?ml)$/i.test(uri.path))
+      .map((document) => [document.uri.toString(), document.getText()]),
+  );
+
 export const transformDSLCommand = async (readFile: ReadFileFunction) => {
   const activeEditor = window.activeTextEditor;
   if (!activeEditor) {

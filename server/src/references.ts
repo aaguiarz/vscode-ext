@@ -1,4 +1,4 @@
-import { Location, Position } from "vscode-languageserver";
+import { CancellationToken, Location, Position } from "vscode-languageserver";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { URI, Utils } from "vscode-uri";
 import {
@@ -48,6 +48,22 @@ function wholeDocument(document: TextDocument): ModelSource {
   return { document, slice: { start: 0, end: document.getText().length } };
 }
 
+// Find the scopes of variables that CEL macros declare, such as `item` in `list.exists(item, item > 0)`.
+function findMacroScopes(code: string): (Span & { name: string })[] {
+  const macros = code.matchAll(/\.\s*(?:all|exists|exists_one|filter|map)\s*\(\s*([A-Za-z_]\w*)\s*,/g);
+  return [...macros].map((match) => {
+    const start = match.index + match[0].indexOf("(");
+    let end = start;
+    let depth = 0;
+    do {
+      if (code[end] === "(") depth++;
+      else if (code[end] === ")") depth--;
+      end++;
+    } while (depth > 0 && end < code.length);
+    return { name: match[1], start, end };
+  });
+}
+
 // Find where the parameters of a condition are used in its CEL expression.
 function findParamUsages(source: string, blockEnd: number, paramNames: string[], paramsEnd: number) {
   if (!paramNames.length) return [];
@@ -55,9 +71,15 @@ function findParamUsages(source: string, blockEnd: number, paramNames: string[],
   const bodyStart = code.indexOf("{", paramsEnd);
   if (bodyStart < 0) return [];
   const names = new Set(paramNames);
+  const body = code.slice(bodyStart);
+  const macroScopes = findMacroScopes(body);
   // Skip field accesses (`other.name`) and function calls (`name(...)`).
-  return [...code.slice(bodyStart).matchAll(/(?<![\w]|\.\s*)[A-Za-z_]\w*(?!\w|\s*\()/g)]
-    .filter(([name]) => names.has(name))
+  return [...body.matchAll(/(?<![\w]|\.\s*)[A-Za-z_]\w*(?!\w|\s*\()/g)]
+    .filter(
+      ({ 0: name, index }) =>
+        names.has(name) &&
+        !macroScopes.some((scope) => scope.name === name && index >= scope.start && index < scope.end),
+    )
     .map((match) => ({
       name: match[0],
       start: bodyStart + match.index,
@@ -159,22 +181,63 @@ function getStoreOccurrences(
   ];
 }
 
+type LoadTupleFileRefs = (file: { uri: URI; document: TextDocument }) => Promise<StoreSymbolRefs>;
+
+// Refs of the tuple files read so far, by URI. They are reused for as long as the text stays the same.
+const tupleFileRefsCache = new Map<string, { text: string; refs: StoreSymbolRefs }>();
+
+// Stores can share a tuple file, so the returned loader parses each one only once per request.
+function createTupleFileRefsLoader(pause: () => Promise<void>): LoadTupleFileRefs {
+  const loading = new Map<string, Promise<StoreSymbolRefs>>();
+  const load = async (key: string, path: string, text: string) => {
+    const cached = tupleFileRefsCache.get(key);
+    if (cached?.text === text) return cached.refs;
+    const refs = await getTupleFileRefs(path, text, pause);
+    tupleFileRefsCache.set(key, { text, refs });
+    return refs;
+  };
+  return ({ uri, document }) => {
+    const key = uri.toString();
+    const refs = loading.get(key) ?? load(key, uri.path, document.getText());
+    loading.set(key, refs);
+    return refs;
+  };
+}
+
+// Returns a function that lets other requests run when the current one has kept the server busy for a while. It throws
+// once the request is cancelled.
+function createPause(token: CancellationToken): () => Promise<void> {
+  const maxBusyMs = 15;
+  let resumedAt = Date.now();
+  return async () => {
+    if (Date.now() - resumedAt >= maxBusyMs) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      resumedAt = Date.now();
+    }
+    if (token.isCancellationRequested) throw new CancellationError();
+  };
+}
+
+/** Thrown when a request is cancelled before it finishes. */
+export class CancellationError extends Error {}
+
 async function loadStoreOccurrences(
   document: TextDocument,
   model: ModelOccurrences,
   readExternalFile: ReadExternalFile,
+  loadTupleFileRefs: LoadTupleFileRefs,
 ): Promise<Occurrence[]> {
   const text = document.getText();
   const info = getStoreReferenceInfo(text, getCachedYamlStoreInfo(document, text));
   const tupleFiles = await Promise.all(
     info.tupleFiles.map((path) => readExternalFile(URI.parse(document.uri), normalizeRelativePath(path))),
   );
-  return [
-    ...getStoreOccurrences(document, info, model),
-    ...tupleFiles.flatMap((file) =>
-      file ? getStoreOccurrences(file.document, getTupleFileRefs(file.uri.path, file.document.getText()), model) : [],
+  const tupleOccurrences = await Promise.all(
+    tupleFiles.map(async (file) =>
+      file ? getStoreOccurrences(file.document, await loadTupleFileRefs(file), model) : [],
     ),
-  ];
+  );
+  return getStoreOccurrences(document, info, model).concat(...tupleOccurrences);
 }
 
 async function loadModelSources(document: TextDocument, readExternalFile: ReadExternalFile): Promise<ModelSource[]> {
@@ -190,7 +253,8 @@ async function loadModelSources(document: TextDocument, readExternalFile: ReadEx
 
 /**
  * Finds the references to the symbol at `position` in its model, and in the store files that use the model together
- * with their tuple files. `listStoreFiles` returns the URIs of the store files to search.
+ * with their tuple files. `listStoreFiles` returns the URIs of the store files to search. Throws a `CancellationError`
+ * when `token` is cancelled.
  */
 export async function findReferences(
   document: TextDocument,
@@ -198,7 +262,10 @@ export async function findReferences(
   includeDeclaration: boolean,
   readExternalFile: ReadExternalFile,
   listStoreFiles: () => Promise<string[]>,
+  token: CancellationToken = CancellationToken.None,
 ): Promise<Location[]> {
+  const pause = createPause(token);
+  const loadTupleFileRefs = createTupleFileRefsLoader(pause);
   // Stores usually share a model, so parse each one only once per request.
   const models = new Map<string, ModelOccurrences>();
   const getModel = (sources: ModelSource[]): ModelOccurrences => {
@@ -211,7 +278,7 @@ export async function findReferences(
   const model = getModel(await loadModelSources(document, readExternalFile));
   const isStore = document.languageId === "yaml-store-openfga";
   const occurrences = model.occurrences.concat(
-    isStore ? await loadStoreOccurrences(document, model, readExternalFile) : [],
+    isStore ? await loadStoreOccurrences(document, model, readExternalFile, loadTupleFileRefs) : [],
   );
 
   const offset = document.offsetAt(position);
@@ -221,11 +288,11 @@ export async function findReferences(
       .filter((item) => normalizeUri(item.document.uri) === documentUri && spanContains(item, offset, true))
       .flatMap(({ symbols }) => symbols),
   );
-  const matches = (item: Occurrence) => item.symbols.some((symbol) => selected.has(symbol));
-  let found = occurrences.filter(matches);
-  const declarationUris = new Set(
-    found.filter(({ isDeclaration }) => isDeclaration).map((item) => normalizeUri(item.document.uri)),
-  );
+  let found = occurrences.filter(({ symbols }) => symbols.some((symbol) => selected.has(symbol)));
+  const declarations = found
+    .filter(({ isDeclaration }) => isDeclaration)
+    .map((item) => ({ uri: normalizeUri(item.document.uri), symbols: item.symbols }));
+  const declarationUris = new Set(declarations.map(({ uri }) => uri));
   if (!declarationUris.size) return [];
 
   // An inline model can only be used by its own store file.
@@ -239,14 +306,26 @@ export async function findReferences(
         const uri = URI.parse(storeUri);
         const store = await readExternalFile(uri, Utils.basename(uri));
         if (!store) return [];
+        await pause();
         const storeInfo = getCachedYamlStoreInfo(store.document, store.document.getText());
         const sources = await loadYamlModelSources(store.document, storeInfo, readExternalFile);
-        if (!sources.some((source) => declarationUris.has(normalizeUri(source.document.uri)))) return [];
+        // The store can share only some modules with this model, and declare other symbols with the same names itself.
+        const sourceUris = new Set(sources.map((source) => normalizeUri(source.document.uri)));
+        const shared = new Set(declarations.flatMap(({ uri, symbols }) => (sourceUris.has(uri) ? symbols : [])));
+        const storeSymbols = new Set([...shared].filter((symbol) => selected.has(symbol)));
+        if (!storeSymbols.size) return [];
         const storeModel = getModel(sources);
         const modelOccurrences = searchedModels.has(storeModel) ? [] : storeModel.occurrences;
         searchedModels.add(storeModel);
-        const storeOccurrences = await loadStoreOccurrences(store.document, storeModel, readExternalFile);
-        return modelOccurrences.concat(storeOccurrences).filter(matches);
+        const storeOccurrences = await loadStoreOccurrences(
+          store.document,
+          storeModel,
+          readExternalFile,
+          loadTupleFileRefs,
+        );
+        return modelOccurrences
+          .concat(storeOccurrences)
+          .filter(({ symbols }) => symbols.some((symbol) => storeSymbols.has(symbol)));
       }),
     );
     found = found.concat(foundInStores.flat());

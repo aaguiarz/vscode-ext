@@ -16,6 +16,8 @@ import {
   DocumentUri,
   DocumentDiagnosticReport,
   DocumentDiagnosticParams,
+  LSPErrorCodes,
+  ResponseError,
 } from "vscode-languageserver";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -54,7 +56,7 @@ import {
   mergeModelIndexes,
 } from "./model-index";
 import { ReadExternalFile, getDefinitionLocations, getDocumentLinks, getSymbolHover } from "./definition";
-import { findReferences } from "./references";
+import { CancellationError, findReferences } from "./references";
 import { URI, Utils } from "vscode-uri";
 
 import { clientUtils } from "./client-utils";
@@ -149,7 +151,9 @@ export function startServer(connection: _Connection) {
     connection.languages.diagnostics.refresh();
   });
 
-  connection.onDidChangeWatchedFiles(() => {
+  connection.onDidChangeWatchedFiles(({ changes }) => {
+    // The client watches every JSON, YAML, and CSV file, because any of them can hold tuples.
+    if (!changes.some(({ uri }) => clientRequests.isRelevantFile(uri))) return;
     clearCompletionCaches();
     externalFileCache.clear();
     // Revalidate all open text documents
@@ -461,13 +465,28 @@ export function startServer(connection: _Connection) {
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
   });
 
-  connection.onReferences(async ({ textDocument, position, context }) => {
+  connection.onReferences(async ({ textDocument, position, context }, token) => {
     const doc = documents.get(textDocument.uri);
     if (!doc) return [];
-    return findReferences(doc, position, context.includeDeclaration, readExternalFile, async () => {
+    const unsavedFiles = await clientRequests.getUnsavedFiles();
+    const readCurrentFile: ReadExternalFile = async (baseUri, relativePath) => {
+      const uri = Utils.resolvePath(baseUri, "..", relativePath);
+      const text = unsavedFiles.get(uri.toString());
+      if (text === undefined || documents.get(uri.toString())) return readExternalFile(baseUri, relativePath);
+      return { uri, document: TextDocument.create(uri.toString(), "openfga", 0, text) };
+    };
+    const listStoreFiles = async () => {
       const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
       return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
-    });
+    };
+    try {
+      return await findReferences(doc, position, context.includeDeclaration, readCurrentFile, listStoreFiles, token);
+    } catch (err) {
+      if (err instanceof CancellationError) {
+        return new ResponseError(LSPErrorCodes.RequestCancelled, "Find All References was cancelled");
+      }
+      throw err;
+    }
   });
 
   connection.onDocumentLinks(({ textDocument }) => {

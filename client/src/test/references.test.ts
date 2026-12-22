@@ -133,6 +133,41 @@ suite("Find All References", () => {
     ]);
   });
 
+  test("Leaves out symbols of other models that share a module", async () => {
+    assert.deepStrictEqual(await references("shared/docs.fga", 6, "member"), [
+      "shared/core/core.fga:7:12 member",
+      "shared/core/other.fga.yaml:7:15 member",
+      "shared/docs.fga:6:20 member",
+      "shared/org.fga:5:12 member",
+      "shared/store.fga.yaml:4:15 member",
+      "shared/store.fga.yaml:7:15 member",
+    ]);
+  });
+
+  test("Tells variables of CEL macros and parameters apart", async () => {
+    assert.deepStrictEqual(await references("macros.fga", 10, "ip:"), [
+      "macros.fga:10:22 ip",
+      "macros.fga:11:47 ip",
+      "macros.fga:11:80 ip",
+    ]);
+  });
+
+  test("Uses unsaved changes of tuple files", async () => {
+    await activate(fixture("tuples.json"));
+    const original = doc.getText();
+    const tupleReferences = async () =>
+      (await references("model.fga", 12, "viewer")).filter((result) => result.startsWith("tuples.json:"));
+    try {
+      const added = '{ "user": "user:dan", "relation": "viewer", "object": "folder:5" },';
+      await setTestContent(original.replace("[", `\n\n[${added}`));
+      assert.deepStrictEqual(await tupleReferences(), ["tuples.json:3:37 viewer", "tuples.json:4:45 viewer"]);
+    } finally {
+      await setTestContent(original);
+      await vscode.commands.executeCommand("workbench.action.files.revert");
+    }
+    assert.deepStrictEqual(await tupleReferences(), ["tuples.json:2:45 viewer"]);
+  });
+
   test("Limits an inline model to its own store", async () => {
     assert.deepStrictEqual(await references("unrelated.fga.yaml", 7, "viewer"), [
       "unrelated.fga.yaml:10:15 viewer",
