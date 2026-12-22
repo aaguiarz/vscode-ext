@@ -122,6 +122,27 @@ suite("Rename Symbol", () => {
     );
   });
 
+  test("Refuses to change what the same text means elsewhere", async () => {
+    // The assertion applies to objects of both types
+    await assertRefused(
+      rename("grouped.fga.yaml", 7, "viewer", "reader"),
+      /grouped\.fga\.yaml:19 also refers to relation 'viewer' of type 'drive'/,
+    );
+    // Another store with its own model reads the same tuples
+    await assertRefused(rename("shared-a.fga.yaml", 7, "viewer", "reader"), /shared-b\.fga\.yaml has another model/);
+  });
+
+  test("Refuses when some references may be missed", async () => {
+    await assertRefused(rename("escaped-userset.fga.yaml", 7, "member", "participant"), /:9 is written with escapes/);
+    await assertRefused(rename("missing.fga.yaml", 7, "viewer", "reader"), /does-not-exist\.json cannot be read/);
+    await assertRefused(rename("broken.fga", 8, "viewer", "reader"), /broken\.fga has syntax errors/);
+    await assertRefused(rename("broken.fga", 10, "viewer", "reader"), /this name: it is not defined/);
+  });
+
+  test("Accepts any valid name", async () => {
+    assert.ok((await rename("model.fga", 11, "folder", "example_user")).includes("model.fga:11 type example_user"));
+  });
+
   test("Offers the current name, and only at symbols", async () => {
     const prepare = async (name: string, line: number, snippet: string) =>
       vscode.commands.executeCommand<{ range: vscode.Range; placeholder: string }>(

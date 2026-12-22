@@ -257,8 +257,9 @@ function getScalarSpan(node: unknown, text: string): { value: string; start: num
 }
 
 // Replace aliases of scalars (`*name`) with the anchored scalar. It keeps its own position, so the text at the anchor
-// gets the meaning of every place that uses it. `anchors` can hold scalars from earlier parts of the file.
-function resolveScalarAliases(doc: Document, anchors = new Map<string, Scalar>()): void {
+// gets the meaning of every place that uses it.
+function resolveScalarAliases(doc: Document): void {
+  const anchors = new Map<string, Scalar>();
   visit(doc, {
     Scalar: (_, node) => {
       if (node.anchor) anchors.set(node.anchor, node);
@@ -315,11 +316,7 @@ function collectTupleRefs(
       const condName = getScalarSpan(conditionNode.get("name", true), text);
       if (condName) {
         conditionRefs.push({ condition: condName.value, start: condName.start, end: condName.end });
-      }
-      // The name has no position when it is an alias from an earlier part of the file.
-      const condition = getStringField(conditionNode, "name");
-      if (condition) {
-        collectContextParamRefs(conditionNode.get("context", true), condition, text, contextParamRefs);
+        collectContextParamRefs(conditionNode.get("context", true), condName.value, text, contextParamRefs);
       }
     }
   }
@@ -482,11 +479,21 @@ function collectEntityNodes(nodes: unknown[], text: string, refs: StoreSymbolRef
     const end = span.end - quoteLength;
     const content = text.slice(start, end);
     const prefix = /^[^:]+:/.exec(span.value)?.[0];
-    if (!prefix || !content.startsWith(prefix)) continue;
+    if (!prefix) continue;
     const relation = /^[^#]*(#.+)$/s.exec(span.value.slice(prefix.length))?.[1] ?? "";
-    // Without its relation, the entity still refers to the type.
-    const value = content.endsWith(relation) ? prefix + relation : prefix;
-    collectEntityRefs(value, (index) => (index < prefix.length ? start + index : end - (value.length - index)), refs);
+    const value = prefix + relation;
+    const isTypeEscaped = !content.startsWith(prefix);
+    const isRelationEscaped = !content.endsWith(relation);
+    const entityRefs = createStoreSymbolRefs();
+    collectEntityRefs(
+      value,
+      (index) => (index < prefix.length ? start + index : end - (value.length - index)),
+      entityRefs,
+    );
+    // A name with escapes has no exact position, so the whole value stands for it.
+    const whole = { start: span.start, end: span.end };
+    refs.typeRefs.push(...entityRefs.typeRefs.map((ref) => (isTypeEscaped ? { ...ref, ...whole } : ref)));
+    refs.relationRefs.push(...entityRefs.relationRefs.map((ref) => (isRelationEscaped ? { ...ref, ...whole } : ref)));
   }
 }
 
@@ -672,6 +679,9 @@ type TupleChunk = { source: string; offset: number };
 
 const tuplesPerChunk = 50;
 
+// Aliases (`*name`) can refer to any earlier part of a file, so a file that has them is not split.
+const hasAlias = /(?:^|[\s,[{])\*[^\s*]/m;
+
 // Split a tuple file into small lists of tuples, because the YAML parser is slow and cannot be interrupted. `offset` is
 // the position of `source` in the file. Chunks are found one at a time, so that the caller can pause between them. A
 // file with an unexpected layout is returned whole.
@@ -681,7 +691,11 @@ function* getTupleChunks(path: string, text: string): Generator<TupleChunk> {
     for (const line of text.matchAll(/[^\r\n]+/g)) yield { source: `[${line[0]}]`, offset: line.index - 1 };
   } else if (/\.json$/i.test(path) && /^\s*\[/.test(text)) {
     yield* getJsonTupleChunks(text);
-  } else if (!/\.json$/i.test(path) && /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)) {
+  } else if (
+    !/\.json$/i.test(path) &&
+    !hasAlias.test(text) &&
+    /^\uFEFF?(?:(?:---)?[ \t]*(?:#.*)?\r?\n)*-\s/.test(text)
+  ) {
     yield* getYamlTupleChunks(text);
   } else {
     yield { source: text, offset: 0 };
@@ -745,16 +759,11 @@ export async function getTupleFileRefs(
   const refs = createStoreSymbolRefs();
   if (!/\.(?:json|jsonl|ya?ml)$/i.test(path)) return refs;
 
-  const anchors = new Map<string, Scalar>();
   for (const { source, offset } of getTupleChunks(path, text)) {
     await pause();
     const chunkRefs = createStoreSymbolRefs();
     const tupleDoc = parseDocument(source);
-    if (/[&*]/.test(source)) {
-      resolveScalarAliases(tupleDoc, anchors);
-      // Later chunks can use the values of these anchors, but not their positions in this chunk.
-      for (const [name, { value }] of anchors) anchors.set(name, new Scalar(value));
-    }
+    if (hasAlias.test(source)) resolveScalarAliases(tupleDoc);
     const tuples = tupleDoc.contents;
     collectTupleRefs(tuples, source, chunkRefs.relationRefs, chunkRefs.conditionRefs, chunkRefs.contextParamRefs);
     collectTupleEntityRefs(tuples, source, chunkRefs);

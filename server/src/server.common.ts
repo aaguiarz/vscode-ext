@@ -18,6 +18,8 @@ import {
   DocumentDiagnosticParams,
   LSPErrorCodes,
   ResponseError,
+  TextDocumentEdit,
+  WorkspaceEdit,
 } from "vscode-languageserver";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -75,6 +77,7 @@ export function startServer(connection: _Connection) {
 
   let hasConfigurationCapability = false;
   let hasWorkspaceFolderCapability = false;
+  let hasDocumentChangesCapability = false;
   let hasDiagnosticRelatedInformationCapability = false;
 
   connection.onInitialize((params: InitializeParams) => {
@@ -86,6 +89,7 @@ export function startServer(connection: _Connection) {
     // If not, we fall back using global settings.
     hasConfigurationCapability = !!(capabilities.workspace && !!capabilities.workspace.configuration);
     hasWorkspaceFolderCapability = !!(capabilities.workspace && !!capabilities.workspace.workspaceFolders);
+    hasDocumentChangesCapability = !!capabilities.workspace?.workspaceEdit?.documentChanges;
     hasDiagnosticRelatedInformationCapability = !!(
       capabilities.textDocument &&
       capabilities.textDocument.publishDiagnostics &&
@@ -468,17 +472,17 @@ export function startServer(connection: _Connection) {
     return doc ? getDefinitionLocations(doc, position, readExternalFile) : [];
   });
 
-  const listStoreFiles = async () => {
+  const listStoreFiles = async (): Promise<string[]> => {
     const openStores = documents.all().filter(({ languageId }) => languageId === "yaml-store-openfga");
     return [...openStores.map(({ uri }) => uri), ...(await clientRequests.findStoreFiles())];
   };
 
   // Reads the current text of files. Each one is read only once per request, because stores can share files.
-  const createCurrentFileReader = (): ReadExternalFile => {
+  const createCurrentFileReader = (getOpenDocument = (uri: string) => documents.get(uri)): ReadExternalFile => {
     const files = new Map<string, ReturnType<ReadExternalFile>>();
     return async (baseUri, relativePath) => {
       const key = Utils.resolvePath(baseUri, "..", relativePath).toString();
-      const openDoc = documents.get(key);
+      const openDoc = getOpenDocument(key);
       if (openDoc) return { uri: URI.parse(key), document: openDoc };
       const file =
         files.get(key) ??
@@ -507,29 +511,61 @@ export function startServer(connection: _Connection) {
   connection.onReferences(async ({ textDocument, position, context }, token) => {
     const doc = documents.get(textDocument.uri);
     if (!doc) return [];
-    const files = { readExternalFile, readTupleFile: createCurrentFileReader(), listStoreFiles };
+    const files = {
+      readExternalFile,
+      readTupleFile: createCurrentFileReader(),
+      listStoreFiles: () =>
+        listStoreFiles().catch((err) => {
+          console.error(`Unable to list store files: ${err}`);
+          return [];
+        }),
+    };
     return answerSymbolRequest(() => findReferences(doc, position, context.includeDeclaration, files, token));
   });
 
-  // Edits need exact positions, so a rename does not use cached files.
+  // Edits need exact positions, so a rename does not use cached files. It works on copies of the open documents, because
+  // these can change in the meantime.
   const createRenameFiles = () => {
-    const readFile = createCurrentFileReader();
-    return { readExternalFile: readFile, readTupleFile: readFile, listStoreFiles };
+    const copies = new Map<string, TextDocument>();
+    const getCopy = (uri: string): TextDocument | undefined => {
+      const doc = documents.get(uri);
+      const copy = copies.get(uri) ?? (doc && TextDocument.create(doc.uri, doc.languageId, doc.version, doc.getText()));
+      if (copy) copies.set(uri, copy);
+      return copy;
+    };
+    const readFile = createCurrentFileReader(getCopy);
+    const files = { readExternalFile: readFile, readTupleFile: readFile, listStoreFiles };
+    // Files that are not synchronized have no known version.
+    const getVersion = (uri: string): number | null => {
+      const version = documents.get(uri)?.version ?? null;
+      if (version !== (copies.get(uri)?.version ?? null)) {
+        throw new RenameError(`${Utils.basename(URI.parse(uri))} changed during the rename. Please try again.`);
+      }
+      return version;
+    };
+    return { files, getCopy, getVersion };
   };
 
-  connection.onPrepareRename(async ({ textDocument, position }, token) => {
-    const doc = documents.get(textDocument.uri);
-    if (!doc) return null;
-    return answerSymbolRequest(async () => (await prepareRename(doc, position, createRenameFiles(), token)) ?? null);
-  });
+  connection.onPrepareRename(({ textDocument, position }, token) =>
+    answerSymbolRequest(async () => {
+      const { files, getCopy } = createRenameFiles();
+      const doc = getCopy(textDocument.uri);
+      return (doc && (await prepareRename(doc, position, files, token))) ?? null;
+    }),
+  );
 
-  connection.onRenameRequest(async ({ textDocument, position, newName }, token) => {
-    const doc = documents.get(textDocument.uri);
-    if (!doc) return null;
-    return answerSymbolRequest(
-      async () => (await renameSymbol(doc, position, newName.trim(), createRenameFiles(), token)) ?? null,
-    );
-  });
+  connection.onRenameRequest(({ textDocument, position, newName }, token) =>
+    answerSymbolRequest(async (): Promise<WorkspaceEdit | null> => {
+      const { files, getCopy, getVersion } = createRenameFiles();
+      const doc = getCopy(textDocument.uri);
+      const changes = doc && (await renameSymbol(doc, position, newName.trim(), files, token));
+      if (!changes) return null;
+      const documentChanges = Object.entries(changes).map(([uri, edits]) =>
+        TextDocumentEdit.create({ uri, version: getVersion(uri) }, edits),
+      );
+      return hasDocumentChangesCapability ? { documentChanges } : { changes };
+    }),
+  );
 
   connection.onDocumentLinks(({ textDocument }) => {
     const doc = documents.get(textDocument.uri);

@@ -26,7 +26,7 @@ import {
   getTupleFileRefs,
 } from "./yaml-utils";
 
-type ModelSource = { document: TextDocument; slice: TextSlice };
+export type ModelSource = { document: TextDocument; slice: TextSlice };
 
 /**
  * A place where a symbol is written. It can stand for several symbols: `viewer` in `viewer from parent` is a relation
@@ -49,7 +49,12 @@ export type FoundOccurrence = Occurrence & { declared: string[] };
 export type SymbolSearch = {
   /** What the document has at the searched position. */
   origin: FoundOccurrence[];
+  /** The matching occurrences, and others that are written in the same place but have another meaning. */
   found: FoundOccurrence[];
+  /** Sources of every model that was searched. */
+  sources: ModelSource[];
+  /** URIs of the stores that use these models. */
+  stores: Set<string>;
 };
 
 // Names cannot contain whitespace, so it is safe as a separator.
@@ -249,7 +254,7 @@ export function evictTupleFileRefs(uri: string): void {
 }
 
 // Stores can share a tuple file, so the returned loader parses each one only once per request.
-function createTupleFileRefsLoader(pause: () => Promise<void>): LoadTupleFileRefs {
+function createTupleFileRefsLoader(pause: () => Promise<void>, isTemporary = false): LoadTupleFileRefs {
   const loading = new Map<string, Promise<StoreSymbolRefs>>();
   const load = async (key: string, path: string, text: string) => {
     const cached = tupleFileRefsCache.get(key);
@@ -258,7 +263,7 @@ function createTupleFileRefsLoader(pause: () => Promise<void>): LoadTupleFileRef
       return cached.refs;
     }
     const refs = await getTupleFileRefs(path, text, pause);
-    cacheTupleFileRefs(key, { text, refs });
+    if (!isTemporary) cacheTupleFileRefs(key, { text, refs });
     return refs;
   };
   return ({ uri, document }) => {
@@ -332,7 +337,33 @@ export type ReferenceFiles = {
   readTupleFile: ReadExternalFile;
   /** Returns the URIs of the store files to search. */
   listStoreFiles: () => Promise<string[]>;
+  /** The files have temporary changes, so what is read from them should not replace the cached references. */
+  isTemporary?: boolean;
 };
+
+export function getPlace({ document, start, end }: Occurrence): string {
+  return `${normalizeUri(document.uri)}#${start}-${end}`;
+}
+
+// The same text can have several occurrences, such as an assertion about a list of objects with different types.
+function withSamePlace(occurrences: Occurrence[], symbols: Set<string>): Occurrence[] {
+  const isMatch = (item: Occurrence) => item.symbols.some((symbol) => symbols.has(symbol));
+  const matching = occurrences.filter(isMatch);
+  const starts = new Set(matching.map(({ start }) => start));
+  const places = new Set(matching.map(getPlace));
+  return occurrences.filter((item) => isMatch(item) || (starts.has(item.start) && places.has(getPlace(item))));
+}
+
+// Stores usually share a model, so the returned function parses each one only once per request.
+function createModelLoader(): (sources: ModelSource[]) => ModelOccurrences {
+  const models = new Map<string, ModelOccurrences>();
+  return (sources) => {
+    const key = JSON.stringify(sources.map((source) => normalizeUri(source.document.uri)).sort());
+    const model = models.get(key) ?? getModelOccurrences(sources);
+    models.set(key, model);
+    return model;
+  };
+}
 
 function addDeclared(occurrences: Occurrence[], { declared }: ModelOccurrences): FoundOccurrence[] {
   return occurrences.map((item) => ({ ...item, declared: item.symbols.filter((symbol) => declared.has(symbol)) }));
@@ -345,20 +376,13 @@ function addDeclared(occurrences: Occurrence[], { declared }: ModelOccurrences):
 export async function searchSymbol(
   document: TextDocument,
   position: Position,
-  { readExternalFile, readTupleFile, listStoreFiles }: ReferenceFiles,
+  { readExternalFile, readTupleFile, listStoreFiles, isTemporary }: ReferenceFiles,
   token: CancellationToken,
 ): Promise<SymbolSearch> {
   const pause = createPause(token);
-  const loadTupleFileRefs = createTupleFileRefsLoader(pause);
+  const loadTupleFileRefs = createTupleFileRefsLoader(pause, isTemporary);
+  const getModel = createModelLoader();
   await pause();
-  // Stores usually share a model, so parse each one only once per request.
-  const models = new Map<string, ModelOccurrences>();
-  const getModel = (sources: ModelSource[]): ModelOccurrences => {
-    const key = JSON.stringify(sources.map((source) => normalizeUri(source.document.uri)).sort());
-    const model = models.get(key) ?? getModelOccurrences(sources);
-    models.set(key, model);
-    return model;
-  };
 
   const modelSources = await loadModelSources(document, readExternalFile);
   await pause();
@@ -377,15 +401,14 @@ export async function searchSymbol(
     model,
   );
   const selected = new Set(origin.flatMap(({ symbols }) => symbols));
-  let found = addDeclared(
-    occurrences.filter(({ symbols }) => symbols.some((symbol) => selected.has(symbol))),
-    model,
-  );
+  let found = addDeclared(withSamePlace(occurrences, selected), model);
+  const allSources = [...modelSources];
+  const stores = new Set(isStore ? [documentUri] : []);
   const declarations = found
-    .filter(({ isDeclaration }) => isDeclaration)
+    .filter(({ isDeclaration, symbols }) => isDeclaration && symbols.some((symbol) => selected.has(symbol)))
     .map((item) => ({ uri: normalizeUri(item.document.uri), symbols: item.symbols }));
   const declarationUris = new Set(declarations.map(({ uri }) => uri));
-  if (!declarationUris.size) return { origin, found: [] };
+  if (!declarationUris.size) return { origin, found: [], sources: allSources, stores };
 
   // An inline model can only be used by its own store file.
   const isInlineModel = isStore && declarationUris.has(documentUri);
@@ -406,7 +429,9 @@ export async function searchSymbol(
         const shared = new Set(declarations.flatMap(({ uri, symbols }) => (sourceUris.has(uri) ? symbols : [])));
         const storeSymbols = new Set([...shared].filter((symbol) => selected.has(symbol)));
         if (!storeSymbols.size) return [];
+        stores.add(storeUri);
         const storeModel = getModel(sources);
+        if (!searchedModels.has(storeModel)) allSources.push(...sources);
         const modelOccurrences = searchedModels.has(storeModel) ? [] : storeModel.occurrences;
         searchedModels.add(storeModel);
         const storeOccurrences = await loadStoreOccurrences(
@@ -415,16 +440,53 @@ export async function searchSymbol(
           readTupleFile,
           loadTupleFileRefs,
         );
-        const matching = modelOccurrences
-          .concat(storeOccurrences)
-          .filter(({ symbols }) => symbols.some((symbol) => storeSymbols.has(symbol)));
-        return addDeclared(matching, storeModel);
+        return addDeclared(withSamePlace(modelOccurrences.concat(storeOccurrences), storeSymbols), storeModel);
       }),
     );
     found = found.concat(foundInStores.flat());
     await pause();
   }
-  return { origin, found };
+  return { origin, found, sources: allSources, stores };
+}
+
+/**
+ * Finds what the text of `fileUris` means to stores other than `searchedStores`. These have other models, but can share
+ * modules or tuple files.
+ */
+export async function findUsesInOtherStores(
+  fileUris: Set<string>,
+  searchedStores: Set<string>,
+  { readExternalFile, readTupleFile, listStoreFiles }: ReferenceFiles,
+  token: CancellationToken,
+): Promise<{ storeUri: string; occurrences: FoundOccurrence[] }[]> {
+  const pause = createPause(token);
+  const loadTupleFileRefs = createTupleFileRefsLoader(pause);
+  const getModel = createModelLoader();
+  const uses: { storeUri: string; occurrences: FoundOccurrence[] }[] = [];
+  for (const storeUri of new Set((await listStoreFiles()).map(normalizeUri))) {
+    if (searchedStores.has(storeUri)) continue;
+    const uri = URI.parse(storeUri);
+    const store = await readExternalFile(uri, Utils.basename(uri));
+    await pause();
+    if (!store) continue;
+    const storeInfo = getCachedYamlStoreInfo(store.document, store.document.getText());
+    const sources = await loadYamlModelSources(store.document, storeInfo, readExternalFile);
+    const usedFiles = [
+      ...sources.map((source) => source.document.uri),
+      ...getCachedStoreReferenceInfo(store.document).tupleFiles.map((path) =>
+        Utils.resolvePath(uri, "..", normalizeRelativePath(path)).toString(),
+      ),
+    ];
+    if (!usedFiles.some((file) => fileUris.has(normalizeUri(file)))) continue;
+    const model = getModel(sources);
+    const storeOccurrences = await loadStoreOccurrences(store.document, model, readTupleFile, loadTupleFileRefs);
+    const occurrences = model.occurrences
+      .concat(storeOccurrences)
+      .filter((item) => fileUris.has(normalizeUri(item.document.uri)));
+    uses.push({ storeUri, occurrences: addDeclared(occurrences, model) });
+  }
+  await pause();
+  return uses;
 }
 
 /** Finds the references to the symbol at `position`. Throws a `CancellationError` when `token` is cancelled. */
@@ -439,8 +501,7 @@ export async function findReferences(
   const locations = new Map<string, Location>();
   for (const item of found) {
     if (item.isDeclaration && !includeDeclaration) continue;
-    const uri = normalizeUri(item.document.uri);
-    locations.set(`${uri}#${item.start}`, { uri: item.document.uri, range: toRange(item.document, item) });
+    locations.set(getPlace(item), { uri: item.document.uri, range: toRange(item.document, item) });
   }
   return [...locations.values()];
 }

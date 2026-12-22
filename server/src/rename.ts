@@ -1,9 +1,19 @@
-import { CancellationToken, Position, Range, TextEdit, WorkspaceEdit } from "vscode-languageserver";
+import { CancellationToken, Position, Range, TextEdit } from "vscode-languageserver";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { URI, Utils } from "vscode-uri";
-import { validator } from "@openfga/syntax-transformer";
+import { transformer, validator } from "@openfga/syntax-transformer";
 import { ReadExternalFile, toRange } from "./definition";
-import { FoundOccurrence, ReferenceFiles, SymbolSearch, normalizeUri, searchSymbol } from "./references";
+import {
+  FoundOccurrence,
+  ModelSource,
+  ReferenceFiles,
+  SymbolSearch,
+  findUsesInOtherStores,
+  getPlace,
+  normalizeUri,
+  searchSymbol,
+} from "./references";
+import { getModFileContents } from "./yaml-utils";
 
 /** Explains to the user why a symbol cannot be renamed. */
 export class RenameError extends Error {}
@@ -26,16 +36,17 @@ function describeSymbol(symbol: string): string {
 }
 
 function describeLocation({ document, start }: FoundOccurrence): string {
-  return `${Utils.basename(URI.parse(document.uri))}:${document.positionAt(start).line + 1}`;
+  return `${basename(document.uri)}:${document.positionAt(start).line + 1}`;
 }
 
-const occurrenceKey = (uri: string, start: number) => `${normalizeUri(uri)}#${start}`;
+const basename = (uri: string) => Utils.basename(URI.parse(uri));
 
 function getTarget({ origin }: SymbolSearch): RenameTarget | undefined {
   if (!origin.length) return undefined;
   const symbols = [...new Set(origin.flatMap(({ declared }) => declared))];
   if (!symbols.length) {
-    throw new RenameError(`Cannot rename ${describeSymbol(origin[0].symbols[0] ?? "symbol")}: it is not defined.`);
+    const [symbol] = origin[0].symbols;
+    throw new RenameError(`Cannot rename ${symbol ? describeSymbol(symbol) : "this name"}: it is not defined.`);
   }
   if (symbols.length > 1) {
     throw new RenameError(
@@ -51,20 +62,21 @@ function getTarget({ origin }: SymbolSearch): RenameTarget | undefined {
 function isValidName(kind: string, name: string): boolean {
   if (!/^[A-Za-z_][\w./-]*$/.test(name)) return false;
   if (kind === "param" && (!/^\w+$/.test(name) || celReservedWords.has(name))) return false;
-  const type = kind === "type" ? name : "example_type";
-  const relation = kind === "relation" ? name : "example_relation";
-  const condition = kind === "condition" ? name : "example_condition";
-  const param = kind === "param" ? name : "example_param";
+  const prefix = name.startsWith("example") ? "sample" : "example";
+  const type = kind === "type" ? name : `${prefix}_type`;
+  const relation = kind === "relation" ? name : `${prefix}_relation`;
+  const condition = kind === "condition" ? name : `${prefix}_condition`;
+  const param = kind === "param" ? name : `${prefix}_param`;
   try {
     validator.validateDSL(
       [
         "model",
         "  schema 1.1",
-        "type example_user",
+        `type ${prefix}_user`,
         `type ${type}`,
         "  relations",
-        `    define ${relation}: [example_user with ${condition}, ${type}#${relation}]`,
-        `    define example_computed: ${relation}`,
+        `    define ${relation}: [${prefix}_user with ${condition}, ${type}#${relation}]`,
+        `    define ${prefix}_computed: ${relation}`,
         `condition ${condition}(${param}: int) {`,
         `  ${param} > 0`,
         "}",
@@ -81,7 +93,7 @@ function getOccurrencesToRename({ found }: SymbolSearch, { symbol, name }: Renam
   // The same place can be found through several models or, for a YAML anchor, through several uses.
   const places = new Map<string, FoundOccurrence>();
   for (const item of found) {
-    const key = occurrenceKey(item.document.uri, item.start);
+    const key = getPlace(item);
     const place = places.get(key);
     places.set(key, place ? { ...place, declared: [...new Set([...place.declared, ...item.declared])] } : item);
   }
@@ -104,6 +116,67 @@ function getOccurrencesToRename({ found }: SymbolSearch, { symbol, name }: Renam
   return occurrences;
 }
 
+// References in a definition with syntax errors may not be found.
+function checkSyntax(sources: ModelSource[]): void {
+  for (const { document, slice } of sources) {
+    const text = document.getText().slice(slice.start, slice.end);
+    // A model inside a store is indented
+    const indent = /^[ \t]*(?=\S)/m.exec(text)?.[0] ?? "";
+    const model = text.replace(/^[ \t]+/gm, (spaces) => (spaces.startsWith(indent) ? spaces.slice(indent.length) : ""));
+    if (transformer.parseDSL(model).errorListener.errors.length) {
+      throw new RenameError(`Cannot rename: the model in ${basename(document.uri)} has syntax errors.`);
+    }
+  }
+}
+
+// Stores with other models are not updated, so the edited text must not mean something to them.
+async function checkOtherStores(
+  { symbol }: RenameTarget,
+  occurrences: FoundOccurrence[],
+  { stores }: SymbolSearch,
+  files: ReferenceFiles,
+  token: CancellationToken,
+): Promise<void> {
+  const places = new Set(occurrences.map(getPlace));
+  const editedUris = new Set(occurrences.map(({ document }) => normalizeUri(document.uri)));
+  for (const { storeUri, occurrences: uses } of await findUsesInOtherStores(editedUris, stores, files, token)) {
+    const use = uses.find((item) => item.declared.length > 0 && places.has(getPlace(item)));
+    if (use) {
+      throw new RenameError(
+        `Cannot rename ${describeSymbol(symbol)}: ${basename(storeUri)} has another model, and also uses the name at ` +
+          `${describeLocation(use)}.`,
+      );
+    }
+  }
+}
+
+type FailedRead = { uri: string; baseUri: string };
+
+// Files that could not be read may use the old name. Ignore the ones that only belong to other models.
+async function checkFailedReads(
+  failedReads: FailedRead[],
+  occurrences: FoundOccurrence[],
+  { stores }: SymbolSearch,
+  { readExternalFile, listStoreFiles }: ReferenceFiles,
+): Promise<void> {
+  if (!failedReads.length) return;
+  const editedUris = new Set(occurrences.map(({ document }) => normalizeUri(document.uri)));
+  const storeUris = new Set((await listStoreFiles()).map(normalizeUri));
+  const isInEditedModel = async (fgaModUri: string) => {
+    const uri = URI.parse(fgaModUri);
+    const fgaMod = await readExternalFile(uri, Utils.basename(uri));
+    return getModFileContents(fgaMod?.document.getText() ?? "").some((path) =>
+      editedUris.has(normalizeUri(Utils.resolvePath(uri, "..", path.replace(/\\/g, "/")).toString())),
+    );
+  };
+  for (const { uri, baseUri } of failedReads) {
+    const isModule = baseUri.endsWith("/fga.mod") && !uri.endsWith("/fga.mod");
+    if (stores.has(baseUri) || storeUris.has(uri) || (isModule && (await isInEditedModel(baseUri)))) {
+      throw new RenameError(`Cannot rename: ${basename(uri)} cannot be read, and may use the old name.`);
+    }
+  }
+}
+
 // Search for the new name in the edited files. It must have the meaning of the old one, and be in the same places.
 async function checkRenamed(
   document: TextDocument,
@@ -117,7 +190,9 @@ async function checkRenamed(
   const byDocument = new Map<string, FoundOccurrence[]>();
   for (const item of occurrences) {
     const uri = normalizeUri(item.document.uri);
-    byDocument.set(uri, [...(byDocument.get(uri) ?? []), item]);
+    const items = byDocument.get(uri);
+    if (items) items.push(item);
+    else byDocument.set(uri, [item]);
   }
 
   const expected = new Set<string>();
@@ -130,7 +205,7 @@ async function checkRenamed(
     let end = 0;
     items.forEach((item, index) => {
       const start = item.start + index * (newName.length - name.length);
-      expected.add(occurrenceKey(uri, start));
+      expected.add(`${uri}#${start}-${start + newName.length}`);
       if (uri === normalizeUri(document.uri) && item.start === origin.start) newOffset = start;
       parts.push(text.slice(end, item.start), newName);
       end = item.end;
@@ -154,13 +229,14 @@ async function checkRenamed(
       readExternalFile: readEdited(files.readExternalFile),
       readTupleFile: readEdited(files.readTupleFile),
       listStoreFiles: files.listStoreFiles,
+      isTemporary: true,
     },
     token,
   );
 
   const missing = new Set(expected);
   for (const item of found) {
-    const key = occurrenceKey(item.document.uri, item.start);
+    const key = getPlace(item);
     missing.delete(key);
     const other = item.declared.find((declared) => declared !== newSymbol);
     if (other) {
@@ -197,7 +273,8 @@ export async function prepareRename(
 
 /**
  * Renames the symbol at `position` in its model, and in the stores that use the model together with their tuple files.
- * Throws a `RenameError` if the name is not valid, or if the rename would change what the model or the tuples mean.
+ * Returns the edits of each file. Throws a `RenameError` if the name is not valid, if a file cannot be checked, or if the
+ * rename would change what the model or the tuples mean.
  */
 export async function renameSymbol(
   document: TextDocument,
@@ -205,22 +282,42 @@ export async function renameSymbol(
   newName: string,
   files: ReferenceFiles,
   token: CancellationToken = CancellationToken.None,
-): Promise<WorkspaceEdit | undefined> {
-  const search = await searchSymbol(document, position, files, token);
+): Promise<Record<string, TextEdit[]> | undefined> {
+  const failedReads: FailedRead[] = [];
+  const trackFailures =
+    (read: ReadExternalFile): ReadExternalFile =>
+    async (baseUri, relativePath) => {
+      const file = await read(baseUri, relativePath);
+      if (!file) {
+        const uri = normalizeUri(Utils.resolvePath(baseUri, "..", relativePath).toString());
+        failedReads.push({ uri, baseUri: normalizeUri(baseUri.toString()) });
+      }
+      return file;
+    };
+  let storeFiles: Promise<string[]> | undefined;
+  const trackedFiles: ReferenceFiles = {
+    readExternalFile: trackFailures(files.readExternalFile),
+    readTupleFile: trackFailures(files.readTupleFile),
+    listStoreFiles: () => (storeFiles ??= files.listStoreFiles()),
+  };
+  const search = await searchSymbol(document, position, trackedFiles, token);
   const target = getTarget(search);
   if (!target) return undefined;
-  if (newName === target.name) return { changes: {} };
+  if (newName === target.name) return {};
 
   const kind = target.symbol.split(" ")[0];
   if (!isValidName(kind, newName)) {
     throw new RenameError(`'${newName}' is not a valid name for a ${kind === "param" ? "condition parameter" : kind}.`);
   }
+  checkSyntax(search.sources);
   const occurrences = getOccurrencesToRename(search, target);
+  await checkOtherStores(target, occurrences, search, trackedFiles, token);
+  await checkFailedReads([...failedReads], occurrences, search, trackedFiles);
   await checkRenamed(document, target, newName, occurrences, files, token);
 
   const changes: Record<string, TextEdit[]> = {};
   for (const item of occurrences) {
     (changes[item.document.uri] ??= []).push(TextEdit.replace(toRange(item.document, item), newName));
   }
-  return { changes };
+  return changes;
 }

@@ -168,6 +168,22 @@ suite("Language server requests", () => {
     assert.strictEqual(locations.length, count + 2);
   });
 
+  test("Refuses a rename when a file changes in the meantime", async () => {
+    files[`${root}/tuples.json`] = "[]";
+    onRead = (uri) => {
+      if (!uri.endsWith("/tuples.json")) return;
+      const contentChanges = [{ text: `# new line\n${model}` }];
+      send({
+        method: "textDocument/didChange",
+        params: { textDocument: { ...textDocument, version: 2 }, contentChanges },
+      });
+    };
+    const rename = () =>
+      request("textDocument/rename", { textDocument, position: { line: 5, character: 12 }, newName: "reader" });
+    const { error } = await rename().response;
+    assert.ok(/model\.fga changed during the rename/.test((error as { message?: string } | undefined)?.message ?? ""));
+  });
+
   test("Ignores changes to files that it does not use", async () => {
     files[`${root}/tuples.json`] = "[]";
     const change = async (name: string) => {
