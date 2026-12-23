@@ -49,9 +49,10 @@ const getFileItem = (item: TestItem): TestItem => (item.parent ? getFileItem(ite
 
 const getErrorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-const createConfiguredCli = async (): Promise<Cli> => {
-  const command = workspace.getConfiguration("openfga").get<string>("cli.path")?.trim() || "fga";
-  return createCli(await findCli(command, workspace.workspaceFolders?.[0]?.uri.fsPath));
+// Folders of a workspace can have their own settings
+const createConfiguredCli = async (folder: Uri | undefined): Promise<Cli> => {
+  const command = workspace.getConfiguration("openfga", folder).get<string>("cli.path")?.trim() || "fga";
+  return createCli(await findCli(command, folder?.fsPath));
 };
 
 const showCliNotFound = async (message: string) => {
@@ -72,7 +73,7 @@ export interface StoreTestController extends Disposable {
 // Shows the tests of the store files in the Testing view, and runs them with the FGA CLI.
 export function createStoreTestController(
   id = "openfga.storeTests",
-  getCli: () => Promise<Cli> = createConfiguredCli,
+  getCli: (folder: Uri | undefined) => Promise<Cli> = createConfiguredCli,
 ): StoreTestController {
   const controller = tests.createTestController(id, "OpenFGA Store Tests");
   // The files of the workspace, which are listed even if they are not open
@@ -104,9 +105,7 @@ export function createStoreTestController(
     controller.items.delete(key);
   };
 
-  const updateFile = (file: TestItem, { tests, error }: StoreTests) => {
-    // While a file is being edited it is often not valid, and its tests would come and go
-    if (error && file.children.size) return;
+  const updateFile = (file: TestItem, { tests }: StoreTests) => {
     const uri = file.uri!;
     const setChildren = (parent: TestItem, children: TestItem[]) => {
       children.forEach((child, index) => (child.sortText = String(index).padStart(6, "0")));
@@ -143,7 +142,9 @@ export function createStoreTestController(
     try {
       const text = getOpenDocument(file.uri!)?.getText() ?? (await fs.readFile(file.uri!.fsPath, "utf8"));
       file.error = undefined;
-      updateFile(file, parseStoreTests(text));
+      const parsed = parseStoreTests(text);
+      // While a file is being edited it is often not valid, and its tests would come and go
+      if (!parsed.error || !file.children.size) updateFile(file, parsed);
     } catch (err) {
       file.error = getErrorMessage(err);
     }
@@ -189,6 +190,9 @@ export function createStoreTestController(
     else if (!item.parent) await loadFile(item);
   };
 
+  const isListed = (item: TestItem): boolean =>
+    item.parent ? item.parent.children.get(item.id) === item && isListed(item.parent) : true;
+
   const runFile = async (
     run: TestRun,
     request: TestRunRequest,
@@ -197,6 +201,7 @@ export function createStoreTestController(
     cli: Promise<Cli>,
     token: CancellationToken,
   ) => {
+    const uri = file.uri!;
     const leaves: { item: TestItem; key: string }[] = [];
     const addLeaves = (item: TestItem) => {
       if (request.exclude?.includes(item)) return;
@@ -206,30 +211,43 @@ export function createStoreTestController(
       else if (item.parent === file) leaves.push({ item, key: getKey(item) });
       else if (item.parent) leaves.push({ item, key: getKey(item.parent, item) });
     };
-    new Set(roots).forEach(addLeaves);
-    if (!leaves.length) return;
-    leaves.forEach(({ item }) => run.started(item));
 
-    const uri = file.uri!;
     const abort = new AbortController();
     const listener = token.onCancellationRequested(() => abort.abort());
     const start = Date.now();
     let parsed: StoreTests | undefined;
     try {
-      if (token.isCancellationRequested) return;
-      const allowExternalFiles = workspace.getConfiguration("openfga", uri).get("test.allowExternalFiles", false);
-      const { runTests } = await cli;
-      // The CLI reads the saved file
+      // The CLI reads the saved file, and its results only tell the position of each assertion. So the tests have to be exactly the ones
+      // of that file, or they would get the results of others.
+      if (getOpenDocument(uri)?.isDirty) {
+        throw new Error(
+          "The file has unsaved changes, and the FGA CLI reads the saved file. Save it and run the test again.",
+        );
+      }
       const text = await fs.readFile(uri.fsPath, "utf8");
       parsed = parseStoreTests(text);
+      updateFile(file, parsed);
+      for (const root of roots.filter((root) => !isListed(root))) {
+        run.errored(root, new TestMessage("This test is no longer in the file."));
+      }
+      roots = roots.filter(isListed);
+      new Set(roots).forEach(addLeaves);
+      if (!leaves.length) return;
+      leaves.forEach(({ item }) => run.started(item));
+
+      const allowExternalFiles = workspace.getConfiguration("openfga", uri).get("test.allowExternalFiles", false);
+      const { runTests } = await cli;
       const { results, summary } = await runTests(uri.fsPath, { allowExternalFiles, signal: abort.signal });
       run.appendOutput(`${workspace.asRelativePath(uri)}\n${summary}\n\n`.replace(/\r?\n/g, "\r\n"));
+      if ((await fs.readFile(uri.fsPath, "utf8")) !== text) {
+        throw new Error("The file changed while its tests were running. Run them again.");
+      }
       const outcomes = getOutcomes(parsed.tests, results);
       if (!outcomes) {
         throw new Error(
           parsed.error
             ? `The FGA CLI can run this file, but the extension cannot read it: ${parsed.error.message}`
-            : "The results of the FGA CLI do not match the tests of the file. Did it change during the run?",
+            : "The results of the FGA CLI do not match the tests of the file.",
         );
       }
 
@@ -239,11 +257,7 @@ export function createStoreTestController(
           run.skipped(item);
           continue;
         }
-        const outcome = outcomes.get(key);
-        if (outcome?.label !== item.label) {
-          run.errored(item, new TestMessage("This test is not in the saved file. Save the file and run it again."));
-          continue;
-        }
+        const outcome = outcomes.get(key)!;
         const messages = outcome.failures.map(({ message, expected, actual }) => {
           const testMessage =
             expected !== undefined && actual !== undefined
@@ -282,17 +296,28 @@ export function createStoreTestController(
         files.set(file, [...(files.get(file) ?? []), item]);
       }
 
-      const cli = getCli();
-      cli.catch((err) => {
-        if (err instanceof CliNotFoundError) void showCliNotFound(err.message);
-      });
+      const clis = new Map<string | undefined, Promise<Cli>>();
+      let isNotFoundShown = false;
+      const getFileCli = (file: TestItem) => {
+        const folder = (workspace.getWorkspaceFolder(file.uri!) ?? workspace.workspaceFolders?.[0])?.uri;
+        let cli = clis.get(folder?.toString());
+        if (!cli) {
+          cli = getCli(folder);
+          cli.catch((err) => {
+            if (!(err instanceof CliNotFoundError) || isNotFoundShown) return;
+            isNotFoundShown = true;
+            void showCliNotFound(err.message);
+          });
+          clis.set(folder?.toString(), cli);
+        }
+        return cli;
+      };
 
       const queue = [...files];
       const work = async () => {
         for (let next = queue.shift(); next && !token.isCancellationRequested; next = queue.shift()) {
           const [file, roots] = next;
-          if (!parsedFiles.has(file.id)) await loadFile(file);
-          await runFile(testRun, request, file, roots, cli, token);
+          await runFile(testRun, request, file, roots, getFileCli(file), token);
         }
       };
       await Promise.all(Array.from({ length: maxParallelFiles }, work));

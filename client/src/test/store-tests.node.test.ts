@@ -1,5 +1,5 @@
 import * as assert from "assert";
-import { promises as fs } from "fs";
+import { promises as fs, writeFileSync } from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -65,7 +65,7 @@ interface Reported {
 // Runs tests with the given CLI, and returns what is reported for each item
 async function runTests(
   file: string,
-  getCli: () => Promise<Cli>,
+  getCli: (folder: vscode.Uri | undefined) => Promise<Cli>,
   select: (item: vscode.TestItem) => vscode.TestItem[] = (item) => [item],
   exclude: (item: vscode.TestItem) => vscode.TestItem[] = () => [],
   source = new vscode.CancellationTokenSource(),
@@ -228,6 +228,17 @@ tests:
       assert.ok(Date.now() - start < 5000);
     });
 
+    test("Reads maps that merge the same map many times", () => {
+      const levels = Array.from({ length: 40 }, (_, i) => `l${i + 1}: &l${i + 1}\n  <<: [*l${i}, *l${i}]\n`).join("");
+      const { tests } = parseStoreTests(
+        `l0: &l0 { viewer: true }\n${levels}tests:\n  - check: [{ user: u, object: o, assertions: *l40 }]\n`,
+      );
+      assert.deepStrictEqual(
+        tests[0].assertions.map(({ label }) => label),
+        ["check u viewer o"],
+      );
+    });
+
     test("Accepts files that are being written", () => {
       for (const source of [
         "",
@@ -368,20 +379,66 @@ tests:
       assert.ok(text(mismatch.reported.get("store.fga.yaml")!.messages[0]).includes("do not match"));
     });
 
-    test("Does not give the result of the saved file to another test", async () => {
+    test("Does not give the results of the saved file to unsaved tests", async () => {
       const document = await vscode.workspace.openTextDocument(getDocUri(storePath));
       const editor = await vscode.window.showTextDocument(document);
-      const line = document.getText().split(/\r?\n/).indexOf("      - user: user:anne");
-      const added = "      - { user: user:zoe, object: document:1, assertions: { viewer: true } }\n";
-      await editor.edit((edit) => edit.insert(new vscode.Position(line, 0), added));
+      await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "# unsaved\n"));
       try {
         const { reported } = await runTests(storePath, fakeCli(storeResults()), (file) => [children(file)[0]]);
-        const { state, messages } = reported.get("check user:zoe viewer document:1")!;
-        assert.strictEqual(state, "errored");
-        assert.ok(text(messages[0]).includes("not in the saved file"));
+        assert.deepStrictEqual(states(reported), { passes: "errored" });
+        assert.ok(text(reported.get("passes")!.messages[0]).includes("unsaved changes"));
       } finally {
         await vscode.commands.executeCommand("workbench.action.files.revert");
       }
+    });
+
+    test("Follows changes of the file before and during the run", async () => {
+      const file = "store-tests/changing.fga.yaml";
+      const uri = getDocUri(file);
+      const write = (...users: string[]) =>
+        fs.writeFile(
+          uri.fsPath,
+          `tests:\n  - name: t\n    check:\n${users.map((user) => `      - { user: ${user}, object: o, assertions: { r: true } }\n`).join("")}`,
+        );
+      const result = { request: { relation: "r" }, expected: true, got: true, error: null, test_result: true };
+      const results = (count: number) => [{ name: "t", check_results: Array(count).fill(result) }];
+      try {
+        await write("anne", "beth");
+        // The tests are listed before this change
+        const before = await runTests(
+          file,
+          async () => {
+            return { runTests: async () => ({ results: results(1), summary: "" }) };
+          },
+          (item) => {
+            writeFileSync(
+              uri.fsPath,
+              "tests:\n  - name: t\n    check: [{ user: zoe, object: o, assertions: { r: true } }]\n",
+            );
+            return children(children(item)[0]);
+          },
+        );
+        assert.deepStrictEqual(states(before.reported), { "check zoe r o": "passed", "check beth r o": "errored" });
+
+        const during = await runTests(file, async () => ({
+          runTests: async () => {
+            await write("carl");
+            return { results: results(1), summary: "" };
+          },
+        }));
+        assert.ok(text(during.reported.get("changing.fga.yaml")!.messages[0]).includes("changed while"));
+      } finally {
+        await fs.unlink(uri.fsPath);
+      }
+    });
+
+    test("Uses the CLI of the workspace folder of each file", async () => {
+      const folders: (string | undefined)[] = [];
+      await runTests(storePath, async (folder) => {
+        folders.push(folder?.toString());
+        return fakeCli(storeResults())();
+      });
+      assert.deepStrictEqual(folders, [vscode.workspace.getWorkspaceFolder(getDocUri(storePath))!.uri.toString()]);
     });
 
     test("Reports nothing for tests cancelled while they run", async () => {

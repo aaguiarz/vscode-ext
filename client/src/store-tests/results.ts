@@ -25,8 +25,6 @@ export interface Failure {
 }
 
 export interface Outcome {
-  // Tells if the outcome is of the test that the editor shows, because ids have the position of the assertion
-  label: string;
   state: "passed" | "failed" | "errored";
   failures: Failure[];
 }
@@ -69,7 +67,7 @@ export function getOutcomes(tests: StoreTest[], results: CliTestResult[]): Map<s
     >;
     if (assertionKinds.some((kind) => lists[kind].length !== test.totals[kind])) return undefined;
 
-    if (!test.assertions.length) outcomes.set(getKey(test), { label: test.name, state: "passed", failures: [] });
+    if (!test.assertions.length) outcomes.set(getKey(test), { state: "passed", failures: [] });
     for (const assertion of test.assertions) {
       const { kind, relation, start, end, cases } = assertion;
       // The CLI reports the assertions of a block in any order
@@ -77,7 +75,6 @@ export function getOutcomes(tests: StoreTest[], results: CliTestResult[]): Map<s
       if (found.length !== cases) return undefined;
       const failed = found.filter(({ test_result }) => !test_result);
       outcomes.set(getKey(test, assertion), {
-        label: assertion.label,
         state: failed.some(({ error }) => error) ? "errored" : failed.length ? "failed" : "passed",
         failures: failed.map((failure) => getFailure(assertion, failure)),
       });

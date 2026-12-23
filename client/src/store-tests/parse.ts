@@ -90,10 +90,15 @@ export function parseStoreTests(text: string): StoreTests {
   };
 
   // The entries of a map, with the ones it merges ("<<") from others
-  const getEntries = (node: unknown, seen: Node[] = []): Map<string, Entry> => {
+  const knownEntries = new Map<Node, Map<string, Entry>>();
+  const getEntries = (node: unknown): Map<string, Entry> => {
     const map = resolve(node);
     const entries = new Map<string, Entry>();
-    if (!isMap(map) || seen.includes(map)) return entries;
+    if (!isMap(map)) return entries;
+    const known = knownEntries.get(map);
+    if (known) return known;
+    // Set before following the merged maps, because one can merge itself
+    knownEntries.set(map, entries);
     const merged: unknown[] = [];
     for (const { key, value } of map.items as Pair<Node, Node | null>[]) {
       // The CLI ignores null keys, and null items of lists
@@ -107,7 +112,7 @@ export function parseStoreTests(text: string): StoreTests {
       }
     }
     for (const source of merged) {
-      for (const [name, entry] of getEntries(source, [...seen, map])) {
+      for (const [name, entry] of getEntries(source)) {
         if (!entries.has(name)) entries.set(name, entry);
       }
     }
