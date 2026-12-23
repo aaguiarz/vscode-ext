@@ -71,24 +71,28 @@ const escapePattern = (name: string) =>
   /[*?[]/.test(name) ? name.replace(/\\/g, "\\\\").replace(/[*?[]/g, "[$&]") : name;
 
 export function createCli(executable: string, run = runCommand): Cli {
-  // Unknown to older versions, which always print the tuples
-  let canOmitTuples = true;
+  // Older versions do not have these flags: they always print the tuples, and always allow external files
+  const unknownFlags = new Set<string>();
 
   const runTests: Cli["runTests"] = async (file, options) => {
-    const omitTuples = canOmitTuples;
+    const optionalFlags = [
+      ["--omit-tuples"],
+      // Always set, because it can also be enabled in the environment or the configuration of the CLI
+      ["--allow-external-files", String(options.allowExternalFiles)],
+    ].filter(([flag]) => !unknownFlags.has(flag));
     const args = [
       "model",
       "test",
       `--tests=${escapePattern(path.basename(file))}`,
       "--verbose",
-      ...(omitTuples ? ["--omit-tuples"] : []),
-      ...(options.allowExternalFiles ? ["--allow-external-files"] : []),
+      ...optionalFlags.map((flag) => flag.join("=")),
     ];
     const { error, stdout, stderr } = await run(executable, args, path.dirname(file), options.signal);
     if (options.signal.aborted) throw new Error("The run was cancelled.");
 
-    if (omitTuples && stderr.includes("unknown flag: --omit-tuples")) {
-      canOmitTuples = false;
+    const unknown = optionalFlags.find(([flag]) => stderr.includes(`unknown flag: ${flag}`));
+    if (unknown) {
+      unknownFlags.add(unknown[0]);
       return runTests(file, options);
     }
 

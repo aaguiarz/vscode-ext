@@ -526,12 +526,13 @@ tests:
       }
     });
 
-    test("Works with versions that do not have --omit-tuples", async () => {
+    test("Works with versions that do not have some flags", async () => {
       const calls: string[][] = [];
       const cli = createCli("fga", async (_, args) => {
         calls.push(args);
-        return args.includes("--omit-tuples")
-          ? { error: new Error("exit 1"), stdout: "", stderr: "Error: unknown flag: --omit-tuples\n" }
+        const unknown = ["--omit-tuples", "--allow-external-files"].find((flag) => args.join().includes(flag));
+        return unknown
+          ? { error: new Error("exit 1"), stdout: "", stderr: `Error: unknown flag: ${unknown}\n` }
           : { error: null, stdout: "null\n", stderr: "Using config file: .fga.yaml\nsummary\n" };
       });
       const options = { allowExternalFiles: true, signal: new AbortController().signal };
@@ -539,12 +540,8 @@ tests:
       assert.deepStrictEqual(await cli.runTests(file, options), { results: [], summary: "summary" });
       await cli.runTests(file, options);
       const args = ["model", "test", "--tests=a [[]1][*].fga.yaml", "--verbose"];
-      const external = "--allow-external-files";
-      assert.deepStrictEqual(calls, [
-        [...args, "--omit-tuples", external],
-        [...args, external],
-        [...args, external],
-      ]);
+      const external = "--allow-external-files=true";
+      assert.deepStrictEqual(calls, [[...args, "--omit-tuples", external], [...args, external], args, args]);
     });
 
     // Set FGA_CLI to the path of the CLI to run these tests with it
@@ -571,7 +568,9 @@ tests:
     cliTest("Needs a setting to read files outside of the folder of the store", async () => {
       const file = "store-tests/external/store [1].fga.yaml";
       const similar = getDocPath("store-tests/external/store x1].fga.yaml");
-      const blocked = await runTests(file, realCli);
+      // The setting wins over the configuration of the CLI
+      process.env.FGA_ALLOW_EXTERNAL_FILES = "true";
+      const blocked = await runTests(file, realCli).finally(() => delete process.env.FGA_ALLOW_EXTERNAL_FILES);
       const error = blocked.reported.get("store [1].fga.yaml")!;
       assert.strictEqual(error.state, "errored");
       assert.ok(text(error.messages[0]).includes("external.fga"), text(error.messages[0]));
