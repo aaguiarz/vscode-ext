@@ -50,7 +50,23 @@ export async function findCli(command: string, workspaceFolder: string | undefin
   );
 }
 
-export function createCli(executable: string): Cli {
+interface CommandOutput {
+  error: Error | null;
+  stdout: string;
+  stderr: string;
+}
+
+const runCommand = (executable: string, args: string[], cwd: string, signal: AbortSignal) =>
+  new Promise<CommandOutput>((resolve) =>
+    execFile(
+      executable,
+      args,
+      { cwd, env: { ...process.env, NO_COLOR: "1" }, maxBuffer: Infinity, signal, windowsHide: true },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }),
+    ),
+  );
+
+export function createCli(executable: string, run = runCommand): Cli {
   // Unknown to older versions, which always print the tuples
   let canOmitTuples = true;
 
@@ -66,22 +82,8 @@ export function createCli(executable: string): Cli {
       ...(omitTuples ? ["--omit-tuples"] : []),
       ...(options.allowExternalFiles ? ["--allow-external-files"] : []),
     ];
-    const { error, stdout, stderr } = await new Promise<{ error: Error | null; stdout: string; stderr: string }>(
-      (resolve) =>
-        execFile(
-          executable,
-          args,
-          {
-            cwd: path.dirname(file),
-            env: { ...process.env, NO_COLOR: "1" },
-            maxBuffer: Infinity,
-            signal: options.signal,
-            windowsHide: true,
-          },
-          (error, stdout, stderr) => resolve({ error, stdout, stderr }),
-        ),
-    );
-    options.signal.throwIfAborted();
+    const { error, stdout, stderr } = await run(executable, args, path.dirname(file), options.signal);
+    if (options.signal.aborted) throw new Error("The run was cancelled.");
 
     if (omitTuples && stderr.includes("unknown flag: --omit-tuples")) {
       canOmitTuples = false;

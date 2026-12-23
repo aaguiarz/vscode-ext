@@ -1,4 +1,17 @@
-import { Alias, Document, LineCounter, Node, Pair, isAlias, isMap, isScalar, isSeq, parseDocument } from "yaml";
+import {
+  Alias,
+  Document,
+  LineCounter,
+  Node,
+  Pair,
+  isAlias,
+  isMap,
+  isNode,
+  isScalar,
+  isSeq,
+  parseDocument,
+  visit,
+} from "yaml";
 
 export type AssertionKind = "check" | "list_objects" | "list_users";
 export const assertionKinds: AssertionKind[] = ["check", "list_objects", "list_users"];
@@ -39,7 +52,8 @@ export interface StoreTest {
 
 export interface StoreTests {
   tests: StoreTest[];
-  hasErrors: boolean;
+  // The first syntax error. The line starts at 0
+  error?: { message: string; line: number };
 }
 
 interface Entry {
@@ -59,8 +73,21 @@ export function parseStoreTests(text: string): StoreTests {
   const lineCounter = new LineCounter();
   const document: Document = parseDocument(text, { lineCounter, merge: true });
 
+  // Alias.resolve() walks the whole document each time, which takes too long in files with many aliases
+  const anchors = new Map<string, Node>();
+  const aliases = new Map<Alias, Node | undefined>();
+  visit(document, (_, node) => {
+    if (isAlias(node)) aliases.set(node, anchors.get(node.source));
+    else if (isNode(node) && node.anchor) anchors.set(node.anchor, node);
+  });
+
   const resolve = (node: unknown): Node | undefined =>
-    isAlias(node) ? (node as Alias).resolve(document) : ((node as Node | null) ?? undefined);
+    isAlias(node) ? aliases.get(node) : ((node as Node | null) ?? undefined);
+
+  const isNull = (node: unknown) => {
+    const resolved = resolve(node);
+    return !resolved || (isScalar(resolved) && resolved.value === null);
+  };
 
   // The entries of a map, with the ones it merges ("<<") from others
   const getEntries = (node: unknown, seen: Node[] = []): Map<string, Entry> => {
@@ -69,6 +96,8 @@ export function parseStoreTests(text: string): StoreTests {
     if (!isMap(map) || seen.includes(map)) return entries;
     const merged: unknown[] = [];
     for (const { key, value } of map.items as Pair<Node, Node | null>[]) {
+      // The CLI ignores null keys, and null items of lists
+      if (isNull(key)) continue;
       const name = getText(key);
       if (name === "<<") {
         const source = resolve(value);
@@ -87,7 +116,7 @@ export function parseStoreTests(text: string): StoreTests {
 
   const getItems = (node: unknown): unknown[] => {
     const seq = resolve(node);
-    return isSeq(seq) ? seq.items : [];
+    return isSeq(seq) ? seq.items.filter((item) => !isNull(item)) : [];
   };
 
   const getText = (node: unknown): string => {
@@ -178,5 +207,12 @@ export function parseStoreTests(text: string): StoreTests {
   });
 
   // The CLI only reads the first document of a file
-  return { tests, hasErrors: document.errors.some(({ code }) => code !== "MULTIPLE_DOCS") };
+  const error = document.errors.find(({ code }) => code !== "MULTIPLE_DOCS");
+  return {
+    tests,
+    error: error && {
+      message: error.message.split("\n")[0],
+      line: Math.max(lineCounter.linePos(error.pos[0]).line - 1, 0),
+    },
+  };
 }

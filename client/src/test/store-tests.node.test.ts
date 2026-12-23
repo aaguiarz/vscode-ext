@@ -68,11 +68,9 @@ async function runTests(
   getCli: () => Promise<Cli>,
   select: (item: vscode.TestItem) => vscode.TestItem[] = (item) => [item],
   exclude: (item: vscode.TestItem) => vscode.TestItem[] = () => [],
-  cancelled = false,
+  source = new vscode.CancellationTokenSource(),
 ) {
   const tests = createStoreTestController(`test-${Date.now()}-${Math.random()}`, getCli);
-  const source = new vscode.CancellationTokenSource();
-  if (cancelled) source.cancel();
   try {
     await tests.resolve();
     const item = getFile(tests, file);
@@ -140,9 +138,9 @@ suite("Store tests", () => {
   suite("Finding tests", () => {
     test("Finds tests and assertions with their positions", async () => {
       const source = await fs.readFile(getDocPath(storePath), "utf8");
-      const { tests, hasErrors } = parseStoreTests(source);
+      const { tests, error } = parseStoreTests(source);
       const lines = source.split(/\r?\n/);
-      assert.strictEqual(hasErrors, false);
+      assert.strictEqual(error, undefined);
       assert.deepStrictEqual(
         tests.map(({ name, totals }) => [name, totals]),
         [
@@ -161,7 +159,7 @@ suite("Store tests", () => {
     });
 
     test("Follows aliases and merged maps", () => {
-      const { tests, hasErrors } = parseStoreTests(`
+      const { tests, error } = parseStoreTests(`
 tests:
   - name: same
     check: &checks
@@ -179,7 +177,7 @@ tests:
     check: *checks
   - check: [{ users: [*anne], object: document:2, assertions: *assertions }]
 `);
-      assert.strictEqual(hasErrors, false);
+      assert.strictEqual(error, undefined);
       assert.deepStrictEqual(
         tests.map(({ id, name }) => [id, name]),
         [
@@ -197,6 +195,39 @@ tests:
       assert.deepStrictEqual(labels, [shared, shared, ["check user:anne viewer document:2"]]);
     });
 
+    test("Ignores the null items and keys that the CLI ignores", () => {
+      const { tests } = parseStoreTests(`
+tests:
+  -
+  - name: nulls
+    check:
+      -
+      - users: [user:anne, ~]
+        object: document:1
+        assertions: { null: false, viewer: true }
+`);
+      assert.deepStrictEqual(
+        tests.map(({ name, totals, assertions }) => [name, totals.check, assertions.map(({ label }) => label)]),
+        [["nulls", 1, ["check user:anne viewer document:1"]]],
+      );
+    });
+
+    test("Reads files with many aliases, that can define an anchor again", () => {
+      const block = (user: string) =>
+        `      - { user: &u ${user}, object: document:1, assertions: &a { viewer: true } }\n`;
+      const uses = "      - { user: *u, object: document:1, assertions: *a }\n".repeat(2000);
+      const start = Date.now();
+      const { tests } = parseStoreTests(
+        `tests:\n  - name: aliases\n    check:\n${block("user:anne")}${uses}${block("user:beth")}${uses}`,
+      );
+      const labels = tests[0].assertions.map(({ label }) => label);
+      assert.strictEqual(labels.length, 4002);
+      assert.strictEqual(labels[2000], "check user:anne viewer document:1");
+      assert.strictEqual(labels[4001], "check user:beth viewer document:1");
+      // Resolving each alias by walking the document takes more than 20 seconds
+      assert.ok(Date.now() - start < 5000);
+    });
+
     test("Accepts files that are being written", () => {
       for (const source of [
         "",
@@ -212,7 +243,7 @@ tests:
       ]) {
         for (const { assertions } of parseStoreTests(source).tests) assert.deepStrictEqual(assertions, [], source);
       }
-      assert.strictEqual(parseStoreTests("tests: [\n").hasErrors, true);
+      assert.strictEqual(parseStoreTests("tests:\n  - [\n").error!.line, 2);
     });
   });
 
@@ -337,6 +368,50 @@ tests:
       assert.ok(text(mismatch.reported.get("store.fga.yaml")!.messages[0]).includes("do not match"));
     });
 
+    test("Does not give the result of the saved file to another test", async () => {
+      const document = await vscode.workspace.openTextDocument(getDocUri(storePath));
+      const editor = await vscode.window.showTextDocument(document);
+      const line = document.getText().split(/\r?\n/).indexOf("      - user: user:anne");
+      const added = "      - { user: user:zoe, object: document:1, assertions: { viewer: true } }\n";
+      await editor.edit((edit) => edit.insert(new vscode.Position(line, 0), added));
+      try {
+        const { reported } = await runTests(storePath, fakeCli(storeResults()), (file) => [children(file)[0]]);
+        const { state, messages } = reported.get("check user:zoe viewer document:1")!;
+        assert.strictEqual(state, "errored");
+        assert.ok(text(messages[0]).includes("not in the saved file"));
+      } finally {
+        await vscode.commands.executeCommand("workbench.action.files.revert");
+      }
+    });
+
+    test("Reports nothing for tests cancelled while they run", async () => {
+      const source = new vscode.CancellationTokenSource();
+      const cli: Cli = {
+        runTests: (_, { signal }) =>
+          new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("cancelled")));
+            source.cancel();
+          }),
+      };
+      const { reported } = await runTests(storePath, async () => cli, undefined, undefined, source);
+      assert.deepStrictEqual([...new Set(Object.values(states(reported)))], ["started"]);
+    });
+
+    test("Does not list the configuration of the CLI", async () => {
+      const uri = getDocUri("store-tests/.fga.yaml");
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode("api-url: http://localhost:8080\n"));
+      const tests = createStoreTestController("test-config", fakeCli([]));
+      try {
+        await vscode.workspace.openTextDocument(uri);
+        await tests.resolve();
+        getFile(tests, storePath);
+        assert.strictEqual(tests.controller.items.get(uri.toString()), undefined);
+      } finally {
+        tests.dispose();
+        await vscode.workspace.fs.delete(uri);
+      }
+    });
+
     test("Does not run cancelled tests", async () => {
       let runs = 0;
       const cli: Cli = {
@@ -345,7 +420,9 @@ tests:
           return { results: storeResults(), summary: "" };
         },
       };
-      const { reported } = await runTests(storePath, async () => cli, undefined, undefined, true);
+      const source = new vscode.CancellationTokenSource();
+      source.cancel();
+      const { reported } = await runTests(storePath, async () => cli, undefined, undefined, source);
       assert.strictEqual(runs, 0);
       assert.strictEqual(reported.size, 0);
     });
@@ -368,6 +445,27 @@ tests:
       } finally {
         process.env.PATH = previous;
       }
+    });
+
+    test("Works with versions that do not have --omit-tuples", async () => {
+      const calls: string[][] = [];
+      const cli = createCli("fga", async (_, args) => {
+        calls.push(args);
+        return args.includes("--omit-tuples")
+          ? { error: new Error("exit 1"), stdout: "", stderr: "Error: unknown flag: --omit-tuples\n" }
+          : { error: null, stdout: "null\n", stderr: "Using config file: .fga.yaml\nsummary\n" };
+      });
+      const options = { allowExternalFiles: true, signal: new AbortController().signal };
+      const file = path.join(os.tmpdir(), "a [1]*.fga.yaml");
+      assert.deepStrictEqual(await cli.runTests(file, options), { results: [], summary: "summary" });
+      await cli.runTests(file, options);
+      const args = ["model", "test", "--tests=a ?1]?.fga.yaml", "--verbose"];
+      const external = "--allow-external-files";
+      assert.deepStrictEqual(calls, [
+        [...args, "--omit-tuples", external],
+        [...args, external],
+        [...args, external],
+      ]);
     });
 
     // Set FGA_CLI to the path of the CLI to run these tests with it

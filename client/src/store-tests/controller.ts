@@ -33,10 +33,11 @@ const installUrl = "https://github.com/openfga/cli#installation";
 
 const toRange = ({ start, end }: SourceRange) => new Range(start.line, start.character, end.line, end.character);
 
-const isStoreDocument = ({ languageId, uri }: TextDocument) =>
-  languageId === "yaml-store-openfga" && uri.scheme === "file";
+const isStoreDocument = ({ languageId, uri }: TextDocument) => languageId === "yaml-store-openfga" && !isIgnored(uri);
 
-const isIgnored = (uri: Uri) => uri.scheme !== "file" || uri.path.includes("/node_modules/");
+// Files that are only named after the extension are the configuration of the CLI
+const isIgnored = (uri: Uri) =>
+  uri.scheme !== "file" || uri.path.includes("/node_modules/") || /\/\.(fga|openfga)\.yaml$/i.test(uri.path);
 
 const getItems = (collection: TestItemCollection): TestItem[] => {
   const items: TestItem[] = [];
@@ -103,9 +104,9 @@ export function createStoreTestController(
     controller.items.delete(key);
   };
 
-  const updateFile = (file: TestItem, { tests, hasErrors }: StoreTests) => {
+  const updateFile = (file: TestItem, { tests, error }: StoreTests) => {
     // While a file is being edited it is often not valid, and its tests would come and go
-    if (hasErrors && file.children.size) return;
+    if (error && file.children.size) return;
     const uri = file.uri!;
     const setChildren = (parent: TestItem, children: TestItem[]) => {
       children.forEach((child, index) => (child.sortText = String(index).padStart(6, "0")));
@@ -161,7 +162,9 @@ export function createStoreTestController(
     );
   };
 
+  let wasDiscovered = false;
   const discover = async () => {
+    wasDiscovered = true;
     const uris = (await findStoreFiles()).map((uri) => Uri.parse(uri)).filter((uri) => !isIgnored(uri));
     const found = new Set(uris.map(String));
     for (const key of workspaceFiles) {
@@ -172,6 +175,13 @@ export function createStoreTestController(
       workspaceFiles.add(uri.toString());
       getOrAddFile(uri);
     }
+  };
+
+  let discovery: NodeJS.Timeout | undefined;
+  const scheduleDiscover = () => {
+    clearTimeout(discovery);
+    // Until the Testing view asks for the files, only the open ones are listed
+    if (wasDiscovered) discovery = setTimeout(() => void discover(), parseDelay);
   };
 
   const resolve = async (item?: TestItem) => {
@@ -204,17 +214,23 @@ export function createStoreTestController(
     const abort = new AbortController();
     const listener = token.onCancellationRequested(() => abort.abort());
     const start = Date.now();
+    let parsed: StoreTests | undefined;
     try {
       if (token.isCancellationRequested) return;
       const allowExternalFiles = workspace.getConfiguration("openfga", uri).get("test.allowExternalFiles", false);
       const { runTests } = await cli;
       // The CLI reads the saved file
       const text = await fs.readFile(uri.fsPath, "utf8");
+      parsed = parseStoreTests(text);
       const { results, summary } = await runTests(uri.fsPath, { allowExternalFiles, signal: abort.signal });
       run.appendOutput(`${workspace.asRelativePath(uri)}\n${summary}\n\n`.replace(/\r?\n/g, "\r\n"));
-      const outcomes = getOutcomes(parseStoreTests(text).tests, results);
+      const outcomes = getOutcomes(parsed.tests, results);
       if (!outcomes) {
-        throw new Error("The results of the FGA CLI do not match the tests of the file. Did it change during the run?");
+        throw new Error(
+          parsed.error
+            ? `The FGA CLI can run this file, but the extension cannot read it: ${parsed.error.message}`
+            : "The results of the FGA CLI do not match the tests of the file. Did it change during the run?",
+        );
       }
 
       const duration = Date.now() - start;
@@ -224,8 +240,8 @@ export function createStoreTestController(
           continue;
         }
         const outcome = outcomes.get(key);
-        if (!outcome) {
-          run.errored(item, new TestMessage("This test is not in the saved file. Save it and run the test again."));
+        if (outcome?.label !== item.label) {
+          run.errored(item, new TestMessage("This test is not in the saved file. Save the file and run it again."));
           continue;
         }
         const messages = outcome.failures.map(({ message, expected, actual }) => {
@@ -243,11 +259,11 @@ export function createStoreTestController(
     } catch (err) {
       if (abort.signal.aborted) return;
       const message = new TestMessage(getErrorMessage(err));
-      // Errors in the store file itself have a line
-      const line = /failed to unmarshal file .* due to yaml: (?:unmarshal errors:\s+)?line (\d+): /.exec(
+      // The CLI only gives the exact line for values it does not expect, and not for syntax errors
+      const line = /failed to unmarshal file .* due to yaml: unmarshal errors:\s+line (\d+): /.exec(
         getErrorMessage(err),
       )?.[1];
-      message.location = new Location(uri, new Position(line ? Number(line) - 1 : 0, 0));
+      message.location = new Location(uri, new Position(line ? Number(line) - 1 : (parsed?.error?.line ?? 0), 0));
       run.appendOutput(`${workspace.asRelativePath(uri)}\n${getErrorMessage(err)}\n\n`.replace(/\r?\n/g, "\r\n"));
       leaves.filter(({ item }) => !roots.includes(item)).forEach(({ item }) => run.skipped(item));
       new Set(roots).forEach((root) => run.errored(root, message));
@@ -316,6 +332,10 @@ export function createStoreTestController(
       workspaceFiles.delete(uri.toString());
       if (!getOpenDocument(uri)) removeFile(uri);
     }),
+    // The watcher may not report the files of a folder that is deleted or moved
+    workspace.onDidDeleteFiles(scheduleDiscover),
+    workspace.onDidRenameFiles(scheduleDiscover),
+    workspace.onDidChangeWorkspaceFolders(scheduleDiscover),
     workspace.onDidOpenTextDocument(onOpen),
     workspace.onDidChangeTextDocument(({ document }) => {
       if (isStoreDocument(document)) scheduleLoad(document.uri);
@@ -334,6 +354,7 @@ export function createStoreTestController(
     resolve,
     run,
     dispose: () => {
+      clearTimeout(discovery);
       pending.forEach((timeout) => clearTimeout(timeout));
       Disposable.from(...subscriptions).dispose();
     },
