@@ -66,6 +66,10 @@ const runCommand = (executable: string, args: string[], cwd: string, signal: Abo
     ),
   );
 
+// The CLI takes names with these characters as patterns. Brackets work on every system, but Windows has no escape character.
+const escapePattern = (name: string) =>
+  /[*?[]/.test(name) ? name.replace(/\\/g, "\\\\").replace(/[*?[]/g, "[$&]") : name;
+
 export function createCli(executable: string, run = runCommand): Cli {
   // Unknown to older versions, which always print the tuples
   let canOmitTuples = true;
@@ -75,9 +79,7 @@ export function createCli(executable: string, run = runCommand): Cli {
     const args = [
       "model",
       "test",
-      // The CLI expands patterns, and has no way to escape them on every system. If "?" matches other files, there are more results
-      // than expected, which is reported.
-      `--tests=${path.basename(file).replace(/[*[]/g, "?")}`,
+      `--tests=${escapePattern(path.basename(file))}`,
       "--verbose",
       ...(omitTuples ? ["--omit-tuples"] : []),
       ...(options.allowExternalFiles ? ["--allow-external-files"] : []),

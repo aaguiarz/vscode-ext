@@ -198,13 +198,20 @@ export function createStoreTestController(
     request: TestRunRequest,
     file: TestItem,
     roots: TestItem[],
-    cli: Promise<Cli>,
+    getFileCli: (file: TestItem) => Promise<Cli>,
     token: CancellationToken,
   ) => {
+    const isExcluded = (item: TestItem): boolean =>
+      !!request.exclude?.includes(item) || (!!item.children.size && getItems(item.children).every(isExcluded));
+    const hasExcludedParent = ({ parent }: TestItem): boolean =>
+      !!parent && (!!request.exclude?.includes(parent) || hasExcludedParent(parent));
+    roots = roots.filter((root) => !isExcluded(root) && !hasExcludedParent(root));
+    if (!roots.length) return;
+
     const uri = file.uri!;
     const leaves: { item: TestItem; key: string }[] = [];
     const addLeaves = (item: TestItem) => {
-      if (request.exclude?.includes(item)) return;
+      if (isExcluded(item)) return;
       if (item.children.size) getItems(item.children).forEach(addLeaves);
       // The CLI still checks the rest of a store that has no tests, or finds out why they cannot be read
       else if (item === file) leaves.push({ item, key: "" });
@@ -236,10 +243,11 @@ export function createStoreTestController(
       leaves.forEach(({ item }) => run.started(item));
 
       const allowExternalFiles = workspace.getConfiguration("openfga", uri).get("test.allowExternalFiles", false);
-      const { runTests } = await cli;
+      const { runTests } = await getFileCli(file);
       const { results, summary } = await runTests(uri.fsPath, { allowExternalFiles, signal: abort.signal });
       run.appendOutput(`${workspace.asRelativePath(uri)}\n${summary}\n\n`.replace(/\r?\n/g, "\r\n"));
-      if ((await fs.readFile(uri.fsPath, "utf8")) !== text) {
+      // With unsaved changes, the items can already be of other tests
+      if ((await fs.readFile(uri.fsPath, "utf8")) !== text || getOpenDocument(uri)?.isDirty) {
         throw new Error("The file changed while its tests were running. Run them again.");
       }
       const outcomes = getOutcomes(parsed.tests, results);
@@ -317,7 +325,7 @@ export function createStoreTestController(
       const work = async () => {
         for (let next = queue.shift(); next && !token.isCancellationRequested; next = queue.shift()) {
           const [file, roots] = next;
-          await runFile(testRun, request, file, roots, getFileCli(file), token);
+          await runFile(testRun, request, file, roots, getFileCli, token);
         }
       };
       await Promise.all(Array.from({ length: maxParallelFiles }, work));

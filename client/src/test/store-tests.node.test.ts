@@ -387,6 +387,28 @@ tests:
         const { reported } = await runTests(storePath, fakeCli(storeResults()), (file) => [children(file)[0]]);
         assert.deepStrictEqual(states(reported), { passes: "errored" });
         assert.ok(text(reported.get("passes")!.messages[0]).includes("unsaved changes"));
+
+        for (const exclude of [(file: vscode.TestItem) => [file], children]) {
+          const noCli = () => assert.fail("The CLI is not needed");
+          const excluded = await runTests(storePath, noCli, undefined, exclude);
+          assert.strictEqual(excluded.reported.size, 0);
+        }
+      } finally {
+        await vscode.commands.executeCommand("workbench.action.files.revert");
+      }
+    });
+
+    test("Does not report results if the file is edited during the run", async () => {
+      const document = await vscode.workspace.openTextDocument(getDocUri(storePath));
+      const editor = await vscode.window.showTextDocument(document);
+      try {
+        const { reported } = await runTests(storePath, async () => ({
+          runTests: async () => {
+            await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "# unsaved\n"));
+            return { results: storeResults(), summary: "" };
+          },
+        }));
+        assert.ok(text(reported.get("store.fga.yaml")!.messages[0]).includes("changed while"));
       } finally {
         await vscode.commands.executeCommand("workbench.action.files.revert");
       }
@@ -516,7 +538,7 @@ tests:
       const file = path.join(os.tmpdir(), "a [1]*.fga.yaml");
       assert.deepStrictEqual(await cli.runTests(file, options), { results: [], summary: "summary" });
       await cli.runTests(file, options);
-      const args = ["model", "test", "--tests=a ?1]?.fga.yaml", "--verbose"];
+      const args = ["model", "test", "--tests=a [[]1][*].fga.yaml", "--verbose"];
       const external = "--allow-external-files";
       assert.deepStrictEqual(calls, [
         [...args, "--omit-tuples", external],
@@ -548,15 +570,21 @@ tests:
 
     cliTest("Needs a setting to read files outside of the folder of the store", async () => {
       const file = "store-tests/external/store [1].fga.yaml";
+      const similar = getDocPath("store-tests/external/store x1].fga.yaml");
       const blocked = await runTests(file, realCli);
-      assert.strictEqual(blocked.reported.get("store [1].fga.yaml")!.state, "errored");
+      const error = blocked.reported.get("store [1].fga.yaml")!;
+      assert.strictEqual(error.state, "errored");
+      assert.ok(text(error.messages[0]).includes("external.fga"), text(error.messages[0]));
 
       const settings = vscode.workspace.getConfiguration("openfga");
       await settings.update("test.allowExternalFiles", true, vscode.ConfigurationTarget.Global);
       try {
+        // Has a similar name, but is not part of the run
+        await fs.writeFile(similar, "wrong: true\n");
         const allowed = await runTests(file, realCli);
         assert.deepStrictEqual(states(allowed.reported), { "check user:anne viewer document:1": "passed" });
       } finally {
+        await fs.unlink(similar);
         await settings.update("test.allowExternalFiles", undefined, vscode.ConfigurationTarget.Global);
       }
     });
