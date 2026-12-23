@@ -50,6 +50,9 @@ export async function findCli(command: string, workspaceFolder: string | undefin
   );
 }
 
+// Reading the output takes several times its size in memory. It is only this large if it has the tuples of the tests.
+const maxOutput = 64 * 1024 * 1024;
+
 interface CommandOutput {
   error: Error | null;
   stdout: string;
@@ -61,7 +64,7 @@ const runCommand = (executable: string, args: string[], cwd: string, signal: Abo
     execFile(
       executable,
       args,
-      { cwd, env: { ...process.env, NO_COLOR: "1" }, maxBuffer: Infinity, signal, windowsHide: true },
+      { cwd, env: { ...process.env, NO_COLOR: "1" }, maxBuffer: maxOutput, signal, windowsHide: true },
       (error, stdout, stderr) => resolve({ error, stdout, stderr }),
     ),
   );
@@ -89,6 +92,14 @@ export function createCli(executable: string, run = runCommand): Cli {
     ];
     const { error, stdout, stderr } = await run(executable, args, path.dirname(file), options.signal);
     if (options.signal.aborted) throw new Error("The run was cancelled.");
+
+    if ((error as NodeJS.ErrnoException | null)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw new Error(
+        unknownFlags.has("--omit-tuples")
+          ? "The output of the FGA CLI is too large, because this version repeats all the tuples in each result. Use a version that has the --omit-tuples flag, or run these tests in the terminal."
+          : "The output of the FGA CLI is too large. Run these tests in the terminal, or split the file.",
+      );
+    }
 
     const unknown = optionalFlags.find(([flag]) => stderr.includes(`unknown flag: ${flag}`));
     if (unknown) {

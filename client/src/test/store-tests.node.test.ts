@@ -544,6 +544,19 @@ tests:
       assert.deepStrictEqual(calls, [[...args, "--omit-tuples", external], [...args, external], args, args]);
     });
 
+    test("Explains when the output is too large", async () => {
+      const cli = createCli("fga", async (_, args) => {
+        const isUnknown = args.includes("--omit-tuples");
+        const error = Object.assign(
+          new Error("maxBuffer"),
+          isUnknown ? {} : { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" },
+        );
+        return { error, stdout: "[{", stderr: isUnknown ? "Error: unknown flag: --omit-tuples" : "" };
+      });
+      const options = { allowExternalFiles: false, signal: new AbortController().signal };
+      await assert.rejects(cli.runTests("a.fga.yaml", options), /too large.*--omit-tuples/);
+    });
+
     // Set FGA_CLI to the path of the CLI to run these tests with it
     const executable = process.env.FGA_CLI;
     const cliTest = executable ? test : test.skip;
