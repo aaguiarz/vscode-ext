@@ -1,0 +1,13 @@
+name: External
+model_file: ../external.fga
+tuples:
+  - user: user:anne
+    relation: viewer
+    object: document:1
+tests:
+  - name: external model
+    check:
+      - user: user:anne
+        object: document:1
+        assertions:
+          viewer: true
