@@ -74,13 +74,14 @@ const escapePattern = (name: string) =>
   /[*?[]/.test(name) ? name.replace(/\\/g, "\\\\").replace(/[*?[]/g, "[$&]") : name;
 
 export function createCli(executable: string, run = runCommand): Cli {
-  // Older versions do not have these flags: they always print the tuples, and always allow external files
+  // Older versions do not have some of these flags: they always print the tuples, and always allow external files
   const unknownFlags = new Set<string>();
 
   const runTests: Cli["runTests"] = async (file, options) => {
     const optionalFlags = [
       ["--omit-tuples"],
-      // Always set, because it can also be enabled in the environment or the configuration of the CLI
+      // Always set, because they can also be enabled in the environment or the configuration of the CLI
+      ["--suppress-summary", "false"],
       ["--allow-external-files", String(options.allowExternalFiles)],
     ].filter(([flag]) => !unknownFlags.has(flag));
     const args = [

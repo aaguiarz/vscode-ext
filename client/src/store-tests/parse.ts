@@ -104,7 +104,8 @@ export function parseStoreTests(text: string): StoreTests {
       // The CLI ignores null keys, and null items of lists
       if (isNull(key)) continue;
       const name = getText(key);
-      if (name === "<<") {
+      // With quotes it is a key like any other
+      if (name === "<<" && isScalar(key) && key.type === "PLAIN") {
         const source = resolve(value);
         merged.push(...(isSeq(source) ? source.items : [source]));
       } else {

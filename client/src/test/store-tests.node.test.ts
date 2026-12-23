@@ -50,7 +50,7 @@ const storeResults = (): CliTestResult[] => [
       { request: { relation: "viewer" }, expected: true, got: false, error: null, test_result: false },
     ],
     list_objects_results: [
-      { request: { relation: "viewer" }, expected: [], got: ["document:1"], error: null, test_result: false },
+      { request: { relation: "viewer" }, expected: [], got: ["document:3"], error: null, test_result: false },
     ],
     list_users_results: null,
   },
@@ -78,12 +78,14 @@ async function runTests(
     const reported = new Map<string, Reported>();
     let output = "";
     let ended = 0;
-    const report =
-      (state: string) =>
-      ({ label }: vscode.TestItem, messages?: vscode.TestMessage | vscode.TestMessage[]) => {
-        const list = Array.isArray(messages) ? messages : messages instanceof vscode.TestMessage ? [messages] : [];
-        reported.set(label, { state, messages: list });
-      };
+    const items = new Map<string, vscode.TestItem>();
+    const report = (state: string) => (item: vscode.TestItem, messages?: vscode.TestMessage | vscode.TestMessage[]) => {
+      const { label } = item;
+      assert.strictEqual(items.get(label) ?? item, item, `Two items are called ${label}`);
+      items.set(label, item);
+      const list = Array.isArray(messages) ? messages : messages instanceof vscode.TestMessage ? [messages] : [];
+      reported.set(label, { state, messages: list });
+    };
     tests.controller.createTestRun = () =>
       ({
         started: report("started"),
@@ -126,11 +128,12 @@ const fakeCli = (results: CliTestResult[]) => async (): Promise<Cli> => ({
 
 const allStates = {
   "check user:anne viewer document:1": "passed",
-  "list_objects user:anne viewer document": "failed",
+  "list_objects user:anne viewer document": "passed",
   "list_users user viewer document:1": "passed",
   "check user:anne, user:beth viewer document:1, document:2": "failed",
   "check user:beth viewer document:1": "failed",
   "check user:beth missing document:1": "errored",
+  "list_objects user:carl viewer document": "failed",
   empty: "passed",
 };
 
@@ -210,6 +213,13 @@ tests:
         tests.map(({ name, totals, assertions }) => [name, totals.check, assertions.map(({ label }) => label)]),
         [["nulls", 1, ["check user:anne viewer document:1"]]],
       );
+    });
+
+    test("Does not merge quoted keys", () => {
+      const { tests } = parseStoreTests(
+        'tests:\n  - check: [{ user: u, object: o, assertions: { "<<": true, viewer: true } }]\n',
+      );
+      assert.strictEqual(tests[0].totals.check, 2);
     });
 
     test("Reads files with many aliases, that can define an anchor again", () => {
@@ -339,10 +349,10 @@ tests:
         group.map(text),
         failsChecks.slice(1).map((pair) => `${pair.replace(" ", " viewer ")}: expected true, but got false`),
       );
-      const [list] = reported.get("list_objects user:anne viewer document")!.messages;
-      assert.strictEqual(text(list), "Expected (none), but got document:1");
+      const [list] = reported.get("list_objects user:carl viewer document")!.messages;
+      assert.strictEqual(text(list), "Expected (none), but got document:3");
       assert.strictEqual(list.expectedOutput, "(none)");
-      assert.strictEqual(list.actualOutput, "document:1");
+      assert.strictEqual(list.actualOutput, "document:3");
       const document = await vscode.workspace.openTextDocument(getDocUri(storePath));
       assert.strictEqual(document.getText(list.location!.range), "viewer: []");
       assert.deepStrictEqual(reported.get("check user:beth missing document:1")!.messages.map(text), [
@@ -540,8 +550,14 @@ tests:
       assert.deepStrictEqual(await cli.runTests(file, options), { results: [], summary: "summary" });
       await cli.runTests(file, options);
       const args = ["model", "test", "--tests=a [[]1][*].fga.yaml", "--verbose"];
+      const summary = "--suppress-summary=false";
       const external = "--allow-external-files=true";
-      assert.deepStrictEqual(calls, [[...args, "--omit-tuples", external], [...args, external], args, args]);
+      assert.deepStrictEqual(calls, [
+        [...args, "--omit-tuples", summary, external],
+        [...args, summary, external],
+        [...args, summary],
+        [...args, summary],
+      ]);
     });
 
     test("Explains when the output is too large", async () => {
@@ -563,7 +579,11 @@ tests:
     const realCli = async () => createCli(await findCli(executable!, undefined));
 
     cliTest("Runs the tests of a store", async () => {
-      const { reported, output } = await runTests(storePath, realCli);
+      // The summary has the messages that older versions leave out of the results
+      process.env.FGA_SUPPRESS_SUMMARY = "true";
+      const { reported, output } = await runTests(storePath, realCli).finally(
+        () => delete process.env.FGA_SUPPRESS_SUMMARY,
+      );
       assert.deepStrictEqual(states(reported), allStates);
       assert.ok(output.includes("Tests 2/3 passing"), output);
       const [missing] = reported.get("check user:beth missing document:1")!.messages;

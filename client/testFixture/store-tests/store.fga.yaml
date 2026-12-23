@@ -60,7 +60,7 @@ tests:
           viewer: true
           missing: true
     list_objects:
-      - user: user:anne
+      - user: user:carl
         type: document
         context:
           age: 1
