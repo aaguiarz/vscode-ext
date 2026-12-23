@@ -6,9 +6,11 @@ export interface ReadFileFunction {
   (uri: URI, file: string, resourceConfig?: { scheme: string; authority: string | undefined }): Promise<string>;
 }
 
+export const storeFilesGlob = "**/*.{fga,openfga}.yaml";
+
 // Lists the store files of the workspace, so the server can find references in files that are not open.
 export const findStoreFiles = async (): Promise<string[]> =>
-  (await workspace.findFiles("**/*.{fga,openfga}.yaml", "**/node_modules/**")).map((uri) => uri.toString());
+  (await workspace.findFiles(storeFilesGlob, "**/node_modules/**")).map((uri) => uri.toString());
 
 // Returns the text of an open file, which can have unsaved changes, or else the saved text, or null without a file. The server is only notified
 // about edits of OpenFGA files, but models also refer to tuples in JSON, YAML, and CSV files.

@@ -45,6 +45,18 @@
             ],
             "default": "off",
             "description": "Traces the communication between VS Code and the openfga language server."
+          },
+          "openfga.cli.path": {
+            "type": "string",
+            "scope": "machine-overridable",
+            "default": "fga",
+            "markdownDescription": "The [FGA CLI](https://github.com/openfga/cli) used to run the tests of `.fga.yaml` files: a command in your `PATH`, or the path of the executable. Relative paths start at the workspace folder."
+          },
+          "openfga.test.allowExternalFiles": {
+            "type": "boolean",
+            "scope": "resource",
+            "default": false,
+            "markdownDescription": "Allow the models and tuple files of a store to be outside of its folder when running its tests, with the `--allow-external-files` option of the FGA CLI. Only enable this for files you trust."
           }
         }
       }
@@ -169,7 +181,9 @@
   "activationEvents": [
     "onLanguage:openfga",
     "onLanguage:mod-openfga",
-    "onLanguage:yaml-store-openfga"
+    "onLanguage:yaml-store-openfga",
+    "workspaceContains:**/*.fga.yaml",
+    "workspaceContains:**/*.openfga.yaml"
   ],
   "scripts": {
     "vscode:prepublish": "npm run compile",

@@ -11,6 +11,7 @@ import {
   transformDSLCommand,
   watchedFilesGlob,
 } from "./extension.common";
+import { createStoreTestController } from "./store-tests/controller";
 
 let client: LanguageClient;
 
@@ -59,7 +60,7 @@ export function activate(context: ExtensionContext) {
 
   client.onRequest("getOpenVersions", getOpenVersions);
 
-  context.subscriptions.push(transformCommand);
+  context.subscriptions.push(transformCommand, createStoreTestController());
 }
 
 export function deactivate(): Thenable<void> | undefined {

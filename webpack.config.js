@@ -86,6 +86,7 @@ const nodeClientConfig = {
     "test/file-changes.node.test": "./src/test/file-changes.node.test.ts",
     "test/references.test": "./src/test/references.test.ts",
     "test/rename.test": "./src/test/rename.test.ts",
+    "test/store-tests.node.test": "./src/test/store-tests.node.test.ts",
     "test/index.node": "./src/test/index.node.ts",
     "test/runTest": "./src/test/runTest.ts",
   },

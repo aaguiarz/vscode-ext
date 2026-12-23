@@ -46,6 +46,11 @@ The extension currently offers these core features, with more to come.
 - Go to Definition for type, relation, and condition references within OpenFGA files (including across modules in `fga.mod` projects), as well as the `model` section, test `assertions`, `tuples[].relation`, `condition.name`, and `context` parameters of a `.fga.yaml` file (supporting inline `model` and external `model_file`, including `fga.mod`)
 - Find All References for types, relations, conditions, and condition parameters, across `fga.mod` modules, the `.fga.yaml` store files that use the model, and their tuple files (`.yaml`, `.json`, `.jsonl`, and `.csv`)
 - Rename Symbol for types, relations, conditions, and condition parameters, in the same files as Find All References. It is refused when the new name is not valid, or when it would change what the model or the tuples mean
+- Run the tests of `.fga.yaml` files from the Testing view or from the editor, and see which assertions fail and why
+  - Needs the [FGA CLI](https://github.com/openfga/cli#installation). Set `openfga.cli.path` if it is not in your `PATH`
+  - Tests run on the saved files. If a store uses a model or tuples outside of its folder, enable `openfga.test.allowExternalFiles`
+  - Stores without a model run against the server and store configured for the CLI, as they do in the terminal
+  - Not available in VS Code for the Web
 - Hover previews for relation and condition references within OpenFGA files (including clickable `type` links for cross-type/multi-type `from` references and clickable `module` links for cross-module types, relations, and conditions in `fga.mod` models) and `.fga.yaml` files (`model` section, test `assertions`, `tuples[].relation`, `condition.name`, and `context` parameters)
 - A unique theme for OpenFGA for VS Code
   - Once installed, go to your extensions
@@ -74,7 +79,7 @@ The extension works great when combined with the [FGA CLI](https://github.com/op
 In order to do that:
 1- Create a working directory to house the files for your store
 2- Inside this directory, create a `model.fga` file with your model
-3- Alongside the `model.fga`, create a `store.yaml` file with the following syntax
+3- Alongside the `model.fga`, create a `store.fga.yaml` file with the following syntax
 
 ```yaml
 ---
@@ -133,10 +138,10 @@ tests: # required
 
 For the full store file syntax, see the [store file documentation](https://openfga.dev/docs/modeling/testing).
 
-When ready to test, from the terminal, and while inside your working directory, run:
+When ready to test, open the Testing view of VS Code, or use the run buttons next to each test and assertion of the file. You can also run the tests from the terminal, while inside your working directory:
 
 ```shell
-fga model test --tests=./store.yaml
+fga model test --tests=./store.fga.yaml
 ```
 
 ## Roadmap

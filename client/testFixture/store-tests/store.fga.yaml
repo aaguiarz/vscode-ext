@@ -1,0 +1,69 @@
+name: Store tests
+model: |
+  model
+    schema 1.1
+  type user
+  type group
+    relations
+      define member: [user]
+  type document
+    relations
+      define viewer: [user, user with recent, group#member]
+  condition recent(age: int) {
+    age < 10
+  }
+tuples:
+  - user: user:anne
+    relation: viewer
+    object: document:1
+  - user: user:carl
+    relation: viewer
+    object: document:3
+    condition:
+      name: recent
+tests:
+  - name: passes
+    check:
+      - user: user:anne
+        object: document:1
+        assertions:
+          viewer: true
+    list_objects:
+      - user: user:anne
+        type: document
+        context:
+          age: 1
+        assertions:
+          viewer:
+            - document:1
+    list_users:
+      - object: document:1
+        user_filter:
+          - type: user
+        assertions:
+          viewer:
+            users:
+              - user:anne
+  - name: fails
+    check:
+      - users:
+          - user:anne
+          - user:beth
+        objects:
+          - document:1
+          - document:2
+        assertions:
+          viewer: true
+      - user: user:beth
+        object: document:1
+        assertions:
+          viewer: true
+          missing: true
+    list_objects:
+      - user: user:anne
+        type: document
+        context:
+          age: 1
+        assertions:
+          viewer: []
+  - name: empty

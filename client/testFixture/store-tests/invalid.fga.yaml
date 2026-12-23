@@ -1,0 +1,13 @@
+name: Invalid
+model: |
+  model
+    schema 1.1
+  type user
+tests:
+  - name: wrong key
+    check:
+      - user: user:anne
+        object: user:anne
+        unknown: true
+        assertions:
+          viewer: true
